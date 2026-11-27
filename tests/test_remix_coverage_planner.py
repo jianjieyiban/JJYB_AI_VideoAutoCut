@@ -127,25 +127,86 @@ class RemixCoveragePlannerTests(unittest.TestCase):
                     self.assertEqual(plan['target_duration_seconds'], 10)
                     self.service.task_service.create_remix_task.assert_called_once_with(project_id='project', plan=plan)
 
-    def test_process_remix_reuses_segments_for_requested_general_highlights(self):
+    def test_process_remix_reuses_segments_for_normalized_requested_paths(self):
+        requested = 'uploads/remix_videos/source.mp4'
+        cached = str(PROJECT_ROOT / 'UPLOADS' / 'REMIX_VIDEOS' / 'SOURCE.MP4').replace('/', '\\')
         plan = {
             'mode': 'general', 'auto_highlight': True,
-            'video_paths': ['source.mp4'], 'target_duration_seconds': 10,
-            'segment_data': {'shots': [{
-                'source_video': 'source.mp4', 'start_time': 0, 'end_time': 20,
+            'video_paths': [requested], 'target_duration_seconds': 10,
+            'segment_data': {'all_shots': [{
+                'source_video': cached, 'start_time': 0, 'end_time': 20,
             }]},
         }
         self.service.task_service = Mock()
         with patch.object(self.service, 'batch_analyze_videos') as analyze:
             self.service.process_remix('project', plan)
             analyze.assert_not_called()
+        self.assertEqual({clip['video_path'] for clip in plan['clips']}, {requested})
         self.assertAlmostEqual(sum(clip['duration'] for clip in plan['clips']), 10)
         self.assertEqual(plan['target_duration_seconds'], 10)
+
+    def test_process_remix_reanalyzes_missing_stale_or_incomplete_segment_pools(self):
+        requested = ['current/a.mp4', 'current/b.mp4']
+        shot_a = {'source_video': requested[0], 'start_time': 0, 'end_time': 20}
+        shot_b = {'source_video': requested[1], 'start_time': 0, 'end_time': 20}
+        stale = {'source_video': 'previous/a.mp4', 'start_time': 0, 'end_time': 20}
+        cases = {
+            'missing': None,
+            'empty': {'shots': []},
+            'stale_same_basename': {'shots': [stale, shot_b]},
+            'extra_source': {'shots': [shot_a, shot_b, stale]},
+            'missing_source': {'shots': [shot_a]},
+            'invalid_source_window': {'shots': [shot_a, dict(shot_b, end_time=0)]},
+            'nonfinite_source_window': {'shots': [shot_a, dict(shot_b, end_time='inf')]},
+        }
+        fresh = [
+            {'path': path, 'highlights': [{'start_time': 30, 'end_time': 35}]}
+            for path in requested
+        ]
+        for name, segment_data in cases.items():
+            with self.subTest(pool=name):
+                plan = {
+                    'mode': 'general', 'video_paths': requested, 'target_duration_seconds': 10,
+                    'segment_data': segment_data, 'clips': [],
+                }
+                self.service.task_service = Mock()
+                with patch.object(self.service, 'batch_analyze_videos', return_value=fresh) as analyze:
+                    self.service.process_remix('project', plan)
+                    analyze.assert_called_once_with(
+                        requested, scene_segmentation='smart_shot', smart_shot_split=True, vision_model=None,
+                    )
+                self.assertEqual({clip['video_path'] for clip in plan['clips']}, set(requested))
+                self.assertTrue(all(30 <= clip['start_time'] < clip['end_time'] <= 35 for clip in plan['clips']))
+
+    def test_process_remix_reused_pool_honors_preferred_highlights_per_source(self):
+        requested = ['a.mp4', 'b.mp4']
+        plan = {
+            'mode': 'general', 'video_paths': requested, 'target_duration_seconds': 10,
+            'segment_data': {'shots': [
+                {'source_video': requested[0], 'start_time': 0, 'end_time': 20},
+                {'source_video': requested[1], 'start_time': 0, 'end_time': 5},
+            ]},
+            'preferred_highlights': [{
+                'video_path': requested[0], 'start_time': 30, 'end_time': 35,
+            }],
+        }
+        self.service.task_service = Mock()
+        with patch.object(self.service, 'batch_analyze_videos') as analyze:
+            self.service.process_remix('project', plan)
+            analyze.assert_not_called()
+        expected_ranges = {requested[0]: (30, 35), requested[1]: (0, 5)}
+        self.assertEqual({clip['video_path'] for clip in plan['clips']}, set(requested))
+        for clip in plan['clips']:
+            start, end = expected_ranges[clip['video_path']]
+            self.assertLessEqual(start, clip['start_time'])
+            self.assertLessEqual(clip['end_time'], end)
+        self.assertTrue(plan['preferred_highlights_applied'])
+        self.assertAlmostEqual(plan['total_duration'], 10)
 
     def test_process_remix_rejects_short_segments_before_creating_task(self):
         plan = {
             'mode': 'general', 'auto_highlight': True,
-            'target_duration_seconds': 60,
+            'video_paths': ['source.mp4'], 'target_duration_seconds': 60,
             'segment_data': {'shots': [{
                 'source_video': 'source.mp4', 'start_time': 0, 'end_time': 22,
             }]},

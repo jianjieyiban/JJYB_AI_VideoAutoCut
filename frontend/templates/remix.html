@@ -4460,8 +4460,6 @@
 
         // 开始混剪 - 完整实现版本，调用真实后端API
         function startRemix() {
-            // 渲染状态与独立时间线导出状态隔离：不得清空步骤7可用方案。
-            window.remixCompletedResult = null;
             console.log('🎵 开始智能混剪...');
             console.log('📊 当前状态:', {
                 uploadedFiles: uploadedFiles.length,
@@ -4570,8 +4568,13 @@
 
             const doStart = async () => {
                 window.currentRemixTaskId = null;
-                window.currentRemixProjectId = null;
                 clearRemixCompletedResult();
+                const generation = window.remixRequestGeneration;
+                const projectId = window.currentRemixProjectId;
+                const files = uploadedFiles.slice();
+                const isCurrent = () => window.remixRequestGeneration === generation &&
+                    window.currentRemixProjectId === projectId && uploadedFiles.length === files.length &&
+                    files.every((file, index) => file === uploadedFiles[index]);
                 document.getElementById('progressContainer').style.display = 'block';
                 document.getElementById('resultContainer').style.display = 'none';
                 updateProgress(0);
@@ -4587,39 +4590,13 @@
 
                 try {
                     // 第一步：确保所有本地视频文件已上传到服务器
-                    const serverVideoPaths = [];
                     if (pgFill && pgText) {
                         pgFill.style.width = '5%';
                         pgFill.textContent = '5%';
                         pgText.textContent = '正在上传本地视频素材到服务器...';
                     }
-                    for (const file of uploadedFiles) {
-                        if (file && file.path) {
-                            // 已经有服务端路径（避免重复上传）
-                            serverVideoPaths.push(file.path);
-                            continue;
-                        }
-
-                        const fd = new FormData();
-                        fd.append('video', file);
-                        // 标记业务场景为混剪，后端将文件存入 uploads/remix_videos
-                        fd.append('scene', 'remix');
-                        const uploadRes = await fetch('/api/upload/video', {
-                            method: 'POST',
-                            body: fd
-                        });
-                        const uploadJson = await uploadRes.json();
-                        if (!uploadJson || uploadJson.code !== 0 || !uploadJson.data || !uploadJson.data.path) {
-                            throw new Error('视频上传失败，请检查网络或文件格式');
-                        }
-                        const serverPath = uploadJson.data.path;
-                        // 记录到 File 对象上，便于后续复用
-                        try { file.path = serverPath; } catch (e) {}
-                        serverVideoPaths.push(serverPath);
-                    }
-                    window.uploadedFiles = uploadedFiles;
-                    const rxVpAfterUpload = document.getElementById('rxVideoPaths');
-                    if (rxVpAfterUpload) rxVpAfterUpload.value = serverVideoPaths.join('\n');
+                    const serverVideoPaths = await rxEnsureUploadedVideoPaths(isCurrent, files);
+                    if (!isCurrent()) return;
                     if (pgFill && pgText) {
                         pgFill.style.width = '20%';
                         pgFill.textContent = '20%';
@@ -4628,19 +4605,20 @@
 
                     const sceneSegmentationEl = document.getElementById('sceneSegmentation');
                     const shouldUseSmartSegment = !sceneSegmentationEl || sceneSegmentationEl.value === 'smart_shot';
-                    const existingSegmentData = rxSegmentData || window.rxSegmentData || window.remixSegmentData;
-                    const hasSegmentShots = existingSegmentData && Array.isArray(existingSegmentData.shots || existingSegmentData.all_shots) && (existingSegmentData.shots || existingSegmentData.all_shots).length > 0;
-                    if (shouldUseSmartSegment && !hasSegmentShots && typeof rxStartSmartSegment === 'function') {
+                    let segmentData;
+                    if (shouldUseSmartSegment) segmentData = rxGetCachedSegmentData(projectId, serverVideoPaths);
+                    if (shouldUseSmartSegment && !segmentData) {
                         if (pgFill && pgText) {
                             pgFill.style.width = '24%';
                             pgFill.textContent = '24%';
                             pgText.textContent = '正在自动执行智能镜头分割，生成可用于混剪的真实镜头池...';
                         }
                         try {
-                            await rxStartSmartSegment(serverVideoPaths, { max_shots_per_video: null });
+                            segmentData = await rxStartSmartSegment(serverVideoPaths, { max_shots_per_video: null }, isCurrent);
                         } catch (segmentError) {
                             throw new Error('智能镜头分割失败，无法继续生成真实混剪时间线：' + (segmentError && segmentError.message ? segmentError.message : '未知错误'));
                         }
+                        if (!isCurrent() || !segmentData) return;
                     }
 
                     // 调用真实后端混剪API
@@ -4653,7 +4631,7 @@
                         body: JSON.stringify({
                             name: projectName,
                             video_paths: serverVideoPaths,
-                            video_names: uploadedFiles.map(function(file, index) {
+                            video_names: files.map(function(file, index) {
                                 return String(file && file.name || serverVideoPaths[index] || '').split(/[\\/]/).pop();
                             }),
                             template: document.getElementById('template') ? document.getElementById('template').value : 'vlog',
@@ -4667,12 +4645,7 @@
                             auto_transition: autoTransition,
                             auto_bgm: autoBGM,
                             auto_voiceover: !!(document.getElementById('autoVoiceover') && document.getElementById('autoVoiceover').checked),
-                            segment_data: (function () {
-                                const segmentData = rxSegmentData || window.rxSegmentData || window.remixSegmentData;
-                                if (!segmentData || typeof segmentData !== 'object') return undefined;
-                                if (Array.isArray(segmentData.all_shots) && !Array.isArray(segmentData.shots)) segmentData.shots = segmentData.all_shots;
-                                return (segmentData.shots || segmentData.all_shots || []).length ? segmentData : undefined;
-                            })(),
+                            segment_data: segmentData && segmentData.shots && segmentData.shots.length ? segmentData : undefined,
                             bgm_file: resolvedMusicPath || undefined,
                             // 音乐卡点模式：后端部分链路优先读 music_path，此处与 bgm_file 保持一致避免丢失 BGM
                             music_path: resolvedMusicPath || undefined,
@@ -4734,6 +4707,7 @@
                         throw new Error((errorData && errorData.msg) || `混剪创建请求失败（HTTP ${generateRes.status}）`);
                     }
                     const generateText = await generateRes.text();
+                    if (!isCurrent()) return;
                     let response;
                     try {
                         response = generateText ? JSON.parse(generateText) : null;
@@ -4788,6 +4762,7 @@
                         }
                     }
                 } catch (error) {
+                    if (!isCurrent()) return;
                     console.error('❌ 混剪请求失败:', error);
                     const friendlyMsg = simplifyBackendError(error && error.message, '混剪请求失败，请检查网络或稍后重试。您的素材选择和参数设置仍保留在当前页面。');
                     Notification.warning(friendlyMsg);
@@ -4800,23 +4775,33 @@
                 }
             };
 
+            const confirmationGeneration = window.remixRequestGeneration;
+            const confirmationProjectId = window.currentRemixProjectId;
+            const confirmationFiles = uploadedFiles.slice();
+            const confirmStart = () => {
+                if (window.remixRequestGeneration !== confirmationGeneration ||
+                    window.currentRemixProjectId !== confirmationProjectId ||
+                    projectNameEl.value !== projectName || uploadedFiles.length !== confirmationFiles.length ||
+                    !confirmationFiles.every((file, index) => file === uploadedFiles[index])) return;
+                doStart();
+            };
             // 主确认对话框（优先使用自定义Notification.confirm，回退到原生confirm）
             const showMainConfirm = () => {
                 try {
                     if (window.Notification && typeof Notification.confirm === 'function') {
-                        Notification.confirm(message, () => { doStart(); });
+                        Notification.confirm(message, confirmStart);
                     } else {
                         // 回退到原生confirm
                         console.log('⚠️ 自定义Notification.confirm不可用，使用原生confirm');
                         if (window.confirm(message)) {
-                            doStart();
+                            confirmStart();
                         }
                     }
                 } catch (e) {
                     console.error('❌ 显示确认对话框失败:', e);
                     // 最后的回退方案：直接执行
                     if (window.confirm('确认开始混剪吗？')) {
-                        doStart();
+                        confirmStart();
                     }
                 }
             };
@@ -4828,9 +4813,14 @@
         async function monitorRemixProgress(taskId) {
             console.log('📊 监控混剪进度:', taskId);
             const projectId = window.currentRemixProjectId;
+            const generation = window.remixRequestGeneration;
+            const files = uploadedFiles.slice();
+            const isCurrent = () => window.remixRequestGeneration === generation &&
+                window.currentRemixProjectId === projectId && window.currentRemixTaskId === taskId &&
+                uploadedFiles.length === files.length && files.every((file, index) => file === uploadedFiles[index]);
 
             const checkProgress = async () => {
-                if (taskId !== window.currentRemixTaskId) return;
+                if (!isCurrent()) return;
                 try {
                     const progressRes = await fetch(`/api/remix/progress/${taskId}`);
                     if (!progressRes.ok) {
@@ -4850,7 +4840,7 @@
                         throw new Error('混剪进度接口返回空或无效响应');
                     }
 
-                    if (taskId !== window.currentRemixTaskId) return;
+                    if (!isCurrent()) return;
                     if (response.code === 0 && response.data) {
                         response.data = Object.assign({}, response.data, {
                             project_id: response.data.project_id || projectId,
@@ -4927,6 +4917,7 @@
                         }
                     }
                 } catch (error) {
+                    if (!isCurrent()) return;
                     console.error('❌ 获取进度失败:', error);
                     const friendlyMsg = simplifyBackendError(error && error.message, '混剪进度查询失败，请检查网络或稍后重试。');
                     Notification.error(friendlyMsg);
@@ -5004,6 +4995,8 @@
             window.remixGeneralResult = null;
             window.remixMusicBeatResult = null;
             window.remixPlan = null;
+            const exportResult = document.getElementById('rxAdvExportResult');
+            if (exportResult) { exportResult.innerHTML = ''; exportResult.style.display = 'none'; }
             updateRemixExportAvailability();
         }
 
@@ -5099,6 +5092,8 @@
 
         // ==================== 智能混剪双模式 ====================
         let rxSegmentData = null;
+        let rxSegmentCache = null;
+        let rxSmartSegmentJob = null;
         let rxSyncData = null;
 
         (function initRemixDualMode() {
@@ -5176,8 +5171,18 @@
             return el ? el.value : 'general';
         }
 
-        async function rxEnsureUploadedVideoPaths() {
-            const files = Array.isArray(uploadedFiles) ? uploadedFiles : [];
+        function rxSegmentScope(projectId, paths) {
+            const projectName = (document.getElementById('projectName') || {}).value || '';
+            return JSON.stringify([projectId || null, projectId ? '' : projectName, Array.from(new Set(paths)).sort()]);
+        }
+
+        function rxGetCachedSegmentData(projectId, paths) {
+            return rxSegmentCache && rxSegmentCache.scope === rxSegmentScope(projectId, paths) &&
+                Array.isArray(rxSegmentData.shots) && rxSegmentData.shots.length ? rxSegmentData : undefined;
+        }
+
+        async function rxEnsureUploadedVideoPaths(isCurrent = () => true, files = uploadedFiles.slice()) {
+            if (!isCurrent()) return [];
             if (!files.length) return rxGetVideoPaths();
 
             const serverPaths = [];
@@ -5201,6 +5206,7 @@
                     body: formData
                 });
                 const result = await response.json();
+                if (!isCurrent()) return [];
                 const serverPath = result && result.code === 0 && result.data ? result.data.path : '';
                 if (!serverPath) {
                     throw new Error((result && result.msg) || `${file.name || '视频'}上传失败`);
@@ -5254,55 +5260,72 @@
             return payload.data;
         }
 
-        async function rxStartSmartSegment(paths, options) {
-            if (window.rxSmartSegmentPromise) return window.rxSmartSegmentPromise;
+        async function rxStartSmartSegment(paths, options, isCurrent) {
+            if (!isCurrent()) return;
+            const scope = rxSegmentScope(window.currentRemixProjectId, paths);
+            if (rxSmartSegmentJob && rxSmartSegmentJob.scope === scope && rxSmartSegmentJob.isCurrent()) {
+                return rxSmartSegmentJob.promise;
+            }
+            const job = { scope, isCurrent };
+            rxSmartSegmentJob = job;
+            const ownsState = () => rxSmartSegmentJob === job && isCurrent() &&
+                !window.rxSmartSegmentPollCancelled && scope === rxSegmentScope(window.currentRemixProjectId, paths);
             const btn = document.getElementById('rxSmartSegmentBtn');
             if (btn) { btn.disabled = true; btn.classList.add('layui-btn-disabled'); }
-            const run = async function () {
-            try {
-                const startResponse = await fetch('/api/remix/smart-segment', {
-                    method: 'POST', headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(Object.assign({ video_paths: paths, export_keyframes: true }, options || {}))
-                });
-                const startPayload = await startResponse.json();
-                if (!startResponse.ok || !startPayload || startPayload.code !== 0 || !startPayload.data || !startPayload.data.task_id) {
-                    throw new Error((startPayload && startPayload.msg) || '启动智能分割失败');
+            window.rxSmartSegmentTaskId = null;
+            window.rxSmartSegmentPollCancelled = false;
+            job.promise = (async function () {
+                try {
+                    const startResponse = await fetch('/api/remix/smart-segment', {
+                        method: 'POST', headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(Object.assign({ video_paths: paths, export_keyframes: true }, options || {}))
+                    });
+                    const startPayload = await startResponse.json();
+                    if (!ownsState()) return;
+                    if (!startResponse.ok || !startPayload || startPayload.code !== 0 || !startPayload.data || !startPayload.data.task_id) {
+                        throw new Error((startPayload && startPayload.msg) || '启动智能分割失败');
+                    }
+                    const taskId = startPayload.data.task_id;
+                    window.rxSmartSegmentTaskId = taskId;
+                    const deadline = Date.now() + 30 * 60 * 1000;
+                    let task;
+                    do {
+                        if (!ownsState()) return;
+                        if (Date.now() > deadline) throw new Error('智能分镜超过 30 分钟仍未结束，已停止轮询以避免持续占用浏览器');
+                        task = await rxPollSmartSegmentTask(taskId);
+                        if (!ownsState()) return;
+                        rxUpdateSmartSegmentProgress(task);
+                        if (task.status === 'pending' || task.status === 'running') await new Promise(function (resolve) { setTimeout(resolve, 1000); });
+                    } while (task.status === 'pending' || task.status === 'running');
+                    if (task.status !== 'completed') throw new Error(task.error || task.message || '智能分割失败');
+                    const result = task.result || {};
+                    if (Array.isArray(result.all_shots) && !Array.isArray(result.shots)) result.shots = result.all_shots;
+                    rxSegmentCache = { scope };
+                    rxSegmentData = result;
+                    window.rxSegmentData = result;
+                    window.remixSegmentData = result;
+                    updateRemixExportAvailability();
+                    rxRenderSmartSegmentResult(result);
+                    if (window.Notification) window.Notification.success('智能镜头分割完成');
+                    return result;
+                } catch (error) {
+                    if (!ownsState()) return;
+                    const message = error && error.message ? error.message : '智能分割失败';
+                    setRemixFailure(message);
+                    rxRender('<div style="color:#dc2626;font-weight:600;">分割失败：' + rxEscape(message) + '</div>');
+                    if (window.Notification) window.Notification.error(message);
+                    throw error;
                 }
-                const taskId = startPayload.data.task_id;
-                window.rxSmartSegmentTaskId = taskId;
-                window.rxSmartSegmentPollCancelled = false;
-                const deadline = Date.now() + 30 * 60 * 1000;
-                let task;
-                do {
-                    if (window.rxSmartSegmentPollCancelled) throw new Error('已停止等待智能分镜结果；后台任务仍可在稍后重新进入页面查询');
-                    if (Date.now() > deadline) throw new Error('智能分镜超过 30 分钟仍未结束，已停止轮询以避免持续占用浏览器');
-                    task = await rxPollSmartSegmentTask(taskId);
-                    rxUpdateSmartSegmentProgress(task);
-                    if (task.status === 'pending' || task.status === 'running') await new Promise(function (resolve) { setTimeout(resolve, 1000); });
-                } while (task.status === 'pending' || task.status === 'running');
-                if (task.status !== 'completed') throw new Error(task.error || task.message || '智能分割失败');
-                const result = task.result || {};
-                if (Array.isArray(result.all_shots) && !Array.isArray(result.shots)) result.shots = result.all_shots;
-                rxSegmentData = result;
-                window.rxSegmentData = result;
-                window.remixSegmentData = result;
-                updateRemixExportAvailability();
-                rxRenderSmartSegmentResult(result);
-                if (window.Notification) window.Notification.success('智能镜头分割完成');
-                return result;
-            } catch (error) {
-                const message = error && error.message ? error.message : '智能分割失败';
-                setRemixFailure(message);
-                rxRender('<div style="color:#dc2626;font-weight:600;">分割失败：' + rxEscape(message) + '</div>');
-                if (window.Notification) window.Notification.error(message);
-                throw error;
+            })();
+            try {
+                return await job.promise;
             } finally {
-                window.rxSmartSegmentTaskId = null;
-                if (btn) { btn.disabled = false; btn.classList.remove('layui-btn-disabled'); }
+                if (rxSmartSegmentJob === job) {
+                    rxSmartSegmentJob = null;
+                    window.rxSmartSegmentTaskId = null;
+                    if (btn) { btn.disabled = false; btn.classList.remove('layui-btn-disabled'); }
+                }
             }
-            };
-            window.rxSmartSegmentPromise = run();
-            try { return await window.rxSmartSegmentPromise; } finally { window.rxSmartSegmentPromise = null; }
         }
 
         window.addEventListener('pagehide', function () {
@@ -5310,13 +5333,22 @@
         });
 
         async function rxSmartSegment(btn) {
+            const generation = window.remixRequestGeneration;
+            const projectId = window.currentRemixProjectId;
+            const files = uploadedFiles.slice();
+            const scope = rxSegmentScope(projectId, files.length ? [] : rxGetVideoPaths());
+            const isCurrent = () => window.remixRequestGeneration === generation &&
+                window.currentRemixProjectId === projectId && uploadedFiles.length === files.length &&
+                files.every((file, index) => file === uploadedFiles[index]) &&
+                scope === rxSegmentScope(projectId, files.length ? [] : rxGetVideoPaths());
             let paths = [];
             try {
-                paths = await rxEnsureUploadedVideoPaths();
+                paths = await rxEnsureUploadedVideoPaths(isCurrent, files);
             } catch (e) {
-                if (window.layer) window.layer.msg('上传视频以进行镜头分割失败：' + (e.message || '未知错误'), { icon: 2 });
+                if (isCurrent() && window.layer) window.layer.msg('上传视频以进行镜头分割失败：' + (e.message || '未知错误'), { icon: 2 });
                 return;
             }
+            if (!isCurrent()) return;
             if (!paths.length) {
                 if (window.layer) window.layer.msg('请先上传或选择视频素材', { icon: 0 });
                 return;
@@ -5325,7 +5357,7 @@
             const useTransnetEl = document.getElementById('rxUseTransnet');
             const threshold = thresholdEl ? parseFloat(thresholdEl.value) : 0.5;
             try {
-                await rxStartSmartSegment(paths, { threshold: Number.isFinite(threshold) ? threshold : 0.5, use_transnetv2: !!(useTransnetEl && useTransnetEl.checked), max_shots_per_video: null });
+                await rxStartSmartSegment(paths, { threshold: Number.isFinite(threshold) ? threshold : 0.5, use_transnetv2: !!(useTransnetEl && useTransnetEl.checked), max_shots_per_video: null }, isCurrent);
             } catch (e) {}
         }
 
@@ -6222,9 +6254,10 @@
                     };
                 });
             }
-            // 其次使用智能分割结果
-            if (!scenes.length && window.remixSegmentData && (window.remixSegmentData.shots || window.remixSegmentData.all_shots || []).length) {
-                scenes = (window.remixSegmentData.shots || window.remixSegmentData.all_shots || []).map(function (s) {
+            // 其次使用当前项目和素材集的智能分割结果
+            const segmentData = !scenes.length && rxGetCachedSegmentData(window.currentRemixProjectId, rxGetVideoPaths());
+            if (segmentData) {
+                scenes = segmentData.shots.map(function (s) {
                     return {
                         id: s.id, start: s.start_time, end: s.end_time, scene_type: s.scene_type,
                         video_path: s.source_video || s.video_path || s.source || ''
@@ -6671,7 +6704,7 @@
         async function rxAdvMultiFormatExport(btn) {
             const exportData = getRemixExportTimeline();
             if (!exportData) {
-                if (window.Notification) Notification.warning('请先生成真实有效的混剪时间线或智能分镜');
+                if (window.Notification) Notification.warning('请先完成混剪成片，生成真实时间线');
                 return;
             }
             const checkboxes = document.querySelectorAll('#rxAdvExportFormats input[type=checkbox]:checked');
@@ -6682,14 +6715,14 @@
             }
 
             const projectName = (window.__currentRemixProject && window.__currentRemixProject.name) || '混剪视频_' + Date.now();
-            const timeline = exportData.timeline;
-
             const body = {
-                timeline: timeline,
+                timeline: rxAdvBuildUniversalTimeline(exportData, projectName),
                 formats: formats,
-                project_name: projectName,
-                output_dir: 'output/exports/multi_format'
+                project_name: projectName
             };
+            const resultEl = document.getElementById('rxAdvExportResult');
+            if (resultEl) { resultEl.innerHTML = ''; resultEl.style.display = 'none'; }
+            const generation = window.remixRequestGeneration;
             const originalText = btn ? btn.textContent : '';
             if (btn) { btn.disabled = true; btn.textContent = '⏳ 导出中...'; }
             try {
@@ -6699,16 +6732,15 @@
                     body: JSON.stringify(body)
                 });
                 const result = await resp.json();
-                if (result.code !== 0) {
-                    if (window.layer) window.layer.msg(result.msg || '导出失败', { icon: 2 });
-                    return;
-                }
+                if (generation !== window.remixRequestGeneration) return;
                 const data = result.data || {};
-                const resultEl = document.getElementById('rxAdvExportResult');
+                const failures = Object.entries(data.failures || {});
+                if (window.layer) window.layer.msg(result.msg || (result.code === 0 ? '导出完成' : '导出失败'),
+                    { icon: result.code !== 0 ? 2 : (failures.length ? 0 : 1) });
                 if (!resultEl) return;
                 resultEl.style.display = 'block';
                 let html = '<div style="padding:10px; background:#fff; border-radius:6px; font-size:12px;">';
-                html += '<div style="font-weight:600; color:#9f1239; margin-bottom:6px;">✅ ' + rxEscape(result.msg || '导出完成') + '</div>';
+                html += '<div style="font-weight:600; color:#9f1239; margin-bottom:6px;">' + rxEscape(result.msg || '导出结果') + '</div>';
                 if (data.download_urls) {
                     html += '<div style="margin-bottom:6px;"><b>下载链接：</b></div><div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:4px;">';
                     Object.keys(data.download_urls).forEach(function (fmt) {
@@ -6720,66 +6752,64 @@
                 if (data.relative_dir) {
                     html += '<div style="margin-top:6px; color:#6b7280;"><b>输出目录：</b>' + rxEscape(data.relative_dir) + '</div>';
                 }
+                if (failures.length) {
+                    html += '<div>未导出：</div><ul>' + failures.map(([format, error]) =>
+                        '<li>' + rxEscape(format) + '：' + rxEscape(error) + '</li>').join('') + '</ul>';
+                }
                 html += '</div>';
                 resultEl.innerHTML = html;
-                if (window.layer) window.layer.msg('多格式导出完成', { icon: 1 });
             } catch (e) {
-                if (window.layer) window.layer.msg('网络错误: ' + e.message, { icon: 2 });
+                if (generation === window.remixRequestGeneration && window.layer) {
+                    window.layer.msg('网络错误: ' + e.message, { icon: 2 });
+                }
             } finally {
-                if (btn) { btn.disabled = false; btn.textContent = originalText; }
+                if (btn) btn.textContent = originalText;
+                updateRemixExportAvailability();
             }
         }
 
-        // 构建通用时间线（直接复用最近一次混剪的真实时间线）
-        function rxAdvBuildUniversalTimeline() {
-            const project = window.__currentRemixProject || {};
-            const sourceTimeline = rxSyncData && Array.isArray(rxSyncData.timeline) ? rxSyncData.timeline : [];
-            const paths = rxGetVideoPaths();
-            const tracks = [];
-
-            if (sourceTimeline.length) {
-                let cursor = 0;
-                const clips = sourceTimeline.map(function (clip, i) {
-                    const duration = Number(clip.final_duration || clip.duration || clip.audio_duration) || 0;
-                    const start = cursor;
-                    cursor += duration;
-                    return {
-                        id: 'v' + i,
-                        source: clip.source_video || clip.video_path || paths[0] || '',
-                        source_start: Number(clip.source_start != null ? clip.source_start : clip.shot_start) || 0,
-                        source_end: Number(clip.source_end != null ? clip.source_end : clip.shot_end) || duration,
-                        start: start,
-                        end: start + duration,
-                        duration: duration,
-                        speed: Number(clip.speed_factor || clip.video_speed || 1),
-                        text: clip.subtitle_text || clip.text || ''
-                    };
-                });
-                tracks.push({ id: 'video', type: 'video', name: '混剪视频轨', clips: clips });
-
-                const subtitles = clips.filter(function (clip) { return clip.text; }).map(function (clip, i) {
-                    return { id: 's' + i, text: clip.text, start: clip.start, end: clip.end, duration: clip.duration };
-                });
-                if (subtitles.length) tracks.push({ id: 'subtitle', type: 'subtitle', name: '字幕轨', clips: subtitles });
-            } else if (rxSegmentData && (rxSegmentData.shots || rxSegmentData.all_shots || []).length) {
-                const clips = (rxSegmentData.shots || rxSegmentData.all_shots || []).map(function (shot, i) {
-                    const start = Number(shot.start_time) || 0;
-                    const end = Number(shot.end_time) || start + (Number(shot.duration) || 0);
-                    return { id: 'v' + i, source: shot.source_video || paths[0] || '', source_start: start, source_end: end, start: start, end: end, duration: end - start };
-                });
-                tracks.push({ id: 'video', type: 'video', name: '原视频镜头轨', clips: clips });
+        // 仅在多格式出口转换，剪映和其他调用方仍使用片段数组。
+        function rxAdvBuildUniversalTimeline(exportData, projectName) {
+            const result = exportData.result;
+            let duration = 0;
+            const clips = exportData.timeline.map(function (clip, i) {
+                const start = Number(clip.start ?? clip.timeline_start ?? duration);
+                const end = Number(clip.end ?? clip.timeline_end ??
+                    (start + Number(clip.final_duration ?? clip.duration ?? (clip.source_end - clip.source_start))));
+                duration = Math.max(duration, end);
+                return {
+                    id: clip.id || 'v' + i, source: clip.source_video,
+                    source_start: clip.source_start, source_end: clip.source_end,
+                    start: start, end: end, duration: end - start,
+                    volume: result.source_audio_replaced ? 0 : (clip.volume ?? 1),
+                    transition_in: clip.transition_in, transition_out: clip.transition_out,
+                    transition_duration: clip.transition_duration,
+                    text: String(clip.subtitle_text || clip.text || '').trim()
+                };
+            });
+            const tracks = [{ id: 'video', type: 'video', name: '混剪视频轨', clips: clips }];
+            const subtitles = clips.filter(clip => clip.text).map((clip, i) => ({
+                id: 's' + i, text: clip.text, start: clip.start, end: clip.end, duration: clip.duration
+            }));
+            if (subtitles.length) tracks.push({ id: 'subtitle', type: 'subtitle', name: '字幕轨', clips: subtitles });
+            const audioTracks = [
+                ['bgm', 'BGM轨', result.bgm_path, Number(result.bgm_duration) || duration, true],
+                ['voiceover', '配音轨', result.audio_paths?.[0], Number(result.audio_duration) || duration, false]
+            ];
+            for (const [id, name, path, sourceDuration, loop] of audioTracks) {
+                if (!path || sourceDuration <= 0) continue;
+                const audioClips = [];
+                for (let start = 0; duration - start > 1e-6;) {
+                    const end = Math.min(start + sourceDuration, duration);
+                    audioClips.push({ id: id + audioClips.length, source: path, source_start: 0,
+                        source_end: end - start, start: start, end: end, duration: end - start });
+                    if (!loop) break;
+                    start = end;
+                }
+                if (audioClips.length) tracks.push({ id: id, type: 'audio', name: name, clips: audioClips });
             }
-
-            const musicPath = (document.getElementById('rxMusicPath').value || '').trim();
-            const duration = tracks.reduce(function (max, track) {
-                return Math.max(max, ...track.clips.map(function (clip) { return Number(clip.end) || 0; }));
-            }, Number(document.getElementById('rxTargetDuration').value || 0));
-            if (musicPath && duration > 0) {
-                tracks.push({ id: 'bgm', type: 'audio', name: 'BGM轨', clips: [{ id: 'bgm0', source: musicPath, source_start: 0, source_end: duration, start: 0, end: duration, duration: duration, volume: 0.5 }] });
-            }
-
-            if (!tracks.length) return null;
-            return { project_name: project.name || '混剪视频', duration: duration, fps: 30, width: 1920, height: 1080, tracks: tracks, assets: [] };
+            return { project_name: projectName, duration: duration, fps: result.fps || 30,
+                width: result.width || 1920, height: result.height || 1080, tracks: tracks };
         }
 
         // ==================== 断点续跑 ====================

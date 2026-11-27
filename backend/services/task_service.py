@@ -7,11 +7,14 @@ Task Service
 
 import logging
 import math
+import random
 import time
 import uuid
 import json
 import threading
 import subprocess
+from tempfile import TemporaryDirectory
+from fractions import Fraction
 from typing import Dict, List, Optional
 from pathlib import Path
 
@@ -27,6 +30,157 @@ from backend.engine.beat_remix_engine import get_beat_remix_engine
 from backend.config.paths import AUDIO_DIR
 
 logger = logging.getLogger(__name__)
+
+
+def _probe_remix_media(path):
+    try:
+        result = subprocess.run([
+            'ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path),
+        ], capture_output=True, text=True, timeout=30, check=True)
+        return json.loads(result.stdout or '{}')
+    except (OSError, subprocess.SubprocessError, ValueError, AttributeError) as exc:
+        logger.warning('无法探测混剪媒体 %s: %s', path, exc)
+        return {}
+
+
+def _probe_audio_duration(path):
+    if not path:
+        return None
+    probe = _probe_remix_media(path)
+    audio = next((stream for stream in probe.get('streams', []) if stream.get('codec_type') == 'audio'), None)
+    if audio is None:
+        return None
+    for value in (audio.get('duration'), (probe.get('format') or {}).get('duration')):
+        try:
+            duration = float(value)
+            if math.isfinite(duration) and duration > 0:
+                return duration
+        except (ValueError, TypeError):
+            continue
+    return None
+
+
+_REMIX_TRANSITIONS = {
+    'fade': 'fade', 'wipe': 'wipeleft', 'zoom': 'zoomin', 'rotate': 'radial',
+    'flip': 'squeezeh', 'glitch': 'pixelize', 'flash': 'fadewhite', 'shake': 'squeezev',
+}
+
+
+def _render_remix_transitions(processor, paths, timeline, overlaps, output_path, style):
+    """Render two-input bridges so the draft only needs contiguous video segments."""
+    infos = [processor.get_video_info(path) for path in paths]
+    first = infos[0]
+    width, height = (max(2, int(first[key]) // 2 * 2) for key in ('width', 'height'))
+    fps = Fraction(first['fps']).limit_denominator(100_000)
+    render_paths = []
+    draft = []
+    cursor = 0.0
+
+    def render(windows, destination, duration, effect=None):
+        command = [processor.ffmpeg_path, '-nostdin', '-v', 'error', '-y', '-filter_complex_threads', '1']
+        filters = []
+        for leg, (index, start) in enumerate(windows):
+            command += ['-i', paths[index]]
+            # Normalize both windows before xfade; seek after converting to the common frame clock.
+            filters.append(f'[{leg}:v]setpts=PTS-STARTPTS,fps={fps},'
+                           f'scale={width}:{height}:force_original_aspect_ratio=decrease:'
+                           f'force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,'
+                           f'setsar=1,format=yuv444p,trim=start={start:.9f}:duration={duration:.9f},'
+                           f'setpts=PTS-STARTPTS[v{leg}]')
+            source = f'[{leg}:a]aresample=48000' if infos[index]['has_audio'] else 'anullsrc=r=48000:cl=stereo'
+            filters.append(f'{source},aformat=channel_layouts=stereo,asetpts=PTS-STARTPTS,apad,'
+                           f'atrim=start={start:.9f}:duration={duration:.9f},asetpts=PTS-STARTPTS[a{leg}]')
+        if effect:
+            filters += [f'[v0][v1]xfade=transition={effect}:duration={duration:.9f}:offset=0[v]',
+                        f'[a0][a1]acrossfade=d={duration:.9f}[a]']
+        result = subprocess.run(command + ['-filter_complex', ';'.join(filters),
+                                '-map', '[v]' if effect else '[v0]', '-map', '[a]' if effect else '[a0]',
+                                '-c:v', 'libx264', '-preset', 'veryfast', '-pix_fmt', 'yuv420p',
+                                '-c:a', 'aac', '-t', f'{duration:.9f}', str(destination)],
+                                capture_output=True, text=True, timeout=600)
+        if result.returncode or not destination.is_file():
+            raise RuntimeError(f'普通转场分段渲染失败 ({effect or "body"}): {result.stderr[-500:]}')
+        render_paths.append(str(destination))
+
+    def add_entry(entry, duration):
+        nonlocal cursor
+        draft.append(dict(entry, id=f'clip-{len(draft)}', start=cursor, end=cursor + duration,
+                          duration=duration, final_duration=duration))
+        cursor += duration
+
+    with TemporaryDirectory(prefix='transition-', dir=Path(paths[0]).parent) as directory:
+        for i, clip in enumerate(timeline):
+            head = overlaps[i]
+            tail = overlaps[i + 1] if i + 1 < len(overlaps) else 0.0
+            length = clip['final_duration']
+            if head:
+                effect = (random.choice(tuple(_REMIX_TRANSITIONS.values()))
+                          if style == 'random' else _REMIX_TRANSITIONS[style])
+                bridge = output_path.with_name(f'{output_path.stem}_transition_{i:03d}.mp4')
+                render([(i - 1, timeline[i - 1]['final_duration'] - head), (i, 0)], bridge, head, effect)
+                add_entry({'source_video': str(bridge), 'source_start': 0.0, 'source_end': head,
+                           'speed_factor': 1.0, 'subtitle_text': '', 'transition_effect': effect,
+                           'transition_overlap_seconds': head}, head)
+            body_duration = length - head - tail
+            render([(i, head)], Path(directory) / f'{i:03d}.mp4', body_duration)
+            add_entry(dict(clip, source_start=clip['source_start'] + head,
+                           source_end=clip['source_end'] - tail), body_duration)
+        if not processor.merge_videos_with_transitions(
+                render_paths, str(output_path), transition='cut',
+                durations=[item['final_duration'] for item in draft]):
+            raise RuntimeError('普通转场分段合并失败')
+    return draft
+
+
+def _render_remix_output(source_path, output_path, plan):
+    resolution = str(plan.get('video_resolution') or plan.get('quality') or '').lower()
+    codec = str(plan.get('video_codec') or 'h264').lower()
+    bitrate_mode = str(plan.get('bitrate_control') or 'auto').lower()
+    dimensions = {'720p': (1280, 720), '1080p': (1920, 1080),
+                  '2k': (2560, 1440), '4k': (3840, 2160)}
+    encoders = {'h264': 'libx264', 'h265': 'libx265', 'hevc': 'libx265',
+                'vp9': 'libvpx-vp9', 'av1': 'libaom-av1'}
+    bitrates = {'low': '3M', 'medium': '6M', 'high': '12M'}
+    if resolution == 'platform-optimal':
+        width, height = {'douyin': (1080, 1920), 'xiaohongshu': (1080, 1440)}.get(
+            plan.get('target_platform'), dimensions['1080p'])
+    elif resolution:
+        if resolution not in dimensions:
+            raise RuntimeError(f'不支持的混剪分辨率: {resolution}')
+        width, height = dimensions[resolution]
+    if codec not in encoders or bitrate_mode not in ('auto', *bitrates):
+        raise RuntimeError(f'不支持的混剪编码或码率模式: {codec}/{bitrate_mode}')
+    if not resolution and codec == 'h264' and bitrate_mode == 'auto':
+        return source_path
+
+    command = ['ffmpeg', '-nostdin', '-v', 'error', '-y', '-i', str(source_path),
+               '-map', '0:v:0', '-map', '0:a:0?']
+    if resolution:
+        command += ['-vf', f'scale={width}:{height}:force_original_aspect_ratio=decrease:'
+                    f'force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1']
+    command += ['-c:v', encoders[codec], '-pix_fmt', 'yuv420p']
+    if codec in ('h264', 'h265', 'hevc'):
+        command += ['-preset', 'veryfast']
+    else:
+        command += ['-cpu-used', '5' if codec == 'vp9' else '6']
+    if codec in ('h265', 'hevc'):
+        command += ['-tag:v', 'hvc1']
+    if bitrate_mode == 'auto':
+        command += ['-crf', '18' if codec == 'h264' else '28']
+        if codec in ('vp9', 'av1'):
+            command += ['-b:v', '0']
+    else:
+        rate = bitrates[bitrate_mode]
+        command += ['-b:v', rate, '-minrate', rate, '-maxrate', rate, '-bufsize', rate]
+        if codec == 'h264':
+            command += ['-x264-params', 'nal-hrd=cbr']
+        elif codec in ('h265', 'hevc'):
+            command += ['-x265-params', 'strict-cbr=1:hrd=1']
+    result = subprocess.run(command + ['-c:a', 'copy', '-movflags', '+faststart', str(output_path)],
+                            capture_output=True, text=True, timeout=3600)
+    if result.returncode != 0 or not output_path.is_file():
+        raise RuntimeError(f'混剪成片编码失败: {result.stderr[-500:]}')
+    return output_path
 
 
 class TaskService:
@@ -53,7 +207,8 @@ class TaskService:
 
         logger.info('✅ TaskService初始化完成，所有引擎已加载')
 
-    def _emit_progress(self, task_id: str, progress: int, step: str, detail: str = None):
+    def _emit_progress(self, task_id: str, progress: int, step: str, detail: str = None,
+                       result_metadata: Optional[Dict] = None):
         """
         发送详细进度更新到前端
 
@@ -70,7 +225,8 @@ class TaskService:
                 'progress': progress,
                 'step': step,
                 'detail': detail or '',
-                'timestamp': time.time()
+                'timestamp': time.time(),
+                **(result_metadata or {}),
             })
         except Exception as e:
             logger.debug(f'进度推送失败 (任务 {task_id}): {e}')
@@ -337,6 +493,27 @@ class TaskService:
             used_beat_remix = False
             timeline: List[Dict] = []
             timeline_cursor = 0.0
+            transition_applied = None
+            transition_overlap = 0.0
+            transition_style = str(plan.get('transition_style') or '').strip().lower()
+            if transition_style == 'auto':
+                transition_style = 'fade'
+            use_transitions = (mode != 'music' and plan.get('auto_transition', True)
+                               and transition_style not in ('', 'cut', 'none'))
+
+            def planned_overlap(previous_duration, available, remaining, first_path):
+                if not use_transitions or not previous_duration:
+                    return 0.0
+                if transition_style not in (*_REMIX_TRANSITIONS, 'random'):
+                    raise RuntimeError(f'不支持的普通转场风格: {transition_style}')
+                fps = float((self.video_processor.get_video_info(first_path) or {}).get('fps') or 0)
+                if not math.isfinite(fps) or fps <= 0:
+                    raise RuntimeError('普通转场无法读取输出帧率')
+                # Overlap consumes source time. Allocate it before cutting, retaining a body on both sides.
+                frames = math.floor(min(0.2, previous_duration / 3, available / 3, remaining / 2) * fps + 1e-8)
+                if frames < 2:
+                    raise RuntimeError('普通转场两侧素材不足两帧重叠，无法保留转场与目标时长')
+                return frames / fps
 
             def record_timeline(source_path, source_start, source_end, text='',
                                 output_duration=None, output_start=None, beat_index=None):
@@ -357,6 +534,7 @@ class TaskService:
                     'final_duration': render_duration,
                     'speed_factor': source_duration / render_duration,
                     'subtitle_text': str(text or ''),
+                    'transition_overlap_seconds': 0.0,
                 }
                 if beat_index is not None:
                     entry['beat_index'] = int(beat_index)
@@ -518,6 +696,7 @@ class TaskService:
                 if clips:
                     # 普通混剪先严格规划，绝不在渲染完成后才发现素材时长不达标。
                     planned_clips = []
+                    overlaps = []
                     remaining = target_duration
                     for raw_clip in clips:
                         if not isinstance(raw_clip, dict):
@@ -544,14 +723,35 @@ class TaskService:
                             raise RuntimeError('精彩片段超出源视频范围: %s' % clip_src)
                         if remaining <= 0:
                             break
-                        use_end = min(end_sec, start_sec + remaining)
+                        previous = planned_clips[-1] if planned_clips else None
+                        overlap = planned_overlap(previous['end_time'] - previous['start_time'],
+                                                  end_sec - start_sec, remaining,
+                                                  planned_clips[0]['video_path']) if previous else 0.0
+                        use_end = min(end_sec, start_sec + remaining + overlap)
                         clip['video_path'] = str(clip_path)
                         clip['start_time'] = start_sec
                         clip['end_time'] = use_end
                         planned_clips.append(clip)
-                        remaining -= use_end - start_sec
+                        overlaps.append(overlap)
+                        remaining -= use_end - start_sec - overlap
+                    if remaining > 1e-6 and any(overlaps) and (plan.get('total_clips') or plan.get('segment_data')):
+                        # The automatic highlight planner targets the unoverlapped length. Recover
+                        # the overlap budget from unused adjacent source footage, without replaying
+                        # any already selected interval or changing explicitly supplied clip ranges.
+                        for clip in reversed(planned_clips):
+                            path, end = clip['video_path'], clip['end_time']
+                            limit = float((self.video_processor.get_video_info(path) or {}).get('duration') or 0)
+                            for other in planned_clips:
+                                if other is not clip and other['video_path'] == path and other['end_time'] > end:
+                                    limit = min(limit, other['start_time'])
+                            extension = min(remaining, max(0.0, limit - end))
+                            clip['end_time'] += extension
+                            remaining -= extension
+                            if remaining <= 1e-6:
+                                break
                     if remaining > 0.08:
-                        raise RuntimeError('精彩片段总时长不足目标时长，拒绝重复、变速或定格补足')
+                        raise RuntimeError('精彩片段扣除转场重叠后不足目标时长' if any(overlaps) else
+                                           '精彩片段总时长不足目标时长，拒绝重复、变速或定格补足')
 
                     segments_dir = self.base_dir / 'temp' / 'remix_clips' / task_id
                     segments_dir.mkdir(parents=True, exist_ok=True)
@@ -625,8 +825,12 @@ class TaskService:
                         merged_path = output_dir / f'{task_id}_clips_merged.mp4'
                         # 稍微提前一些进度，表示已完成片段裁剪
                         self._emit_progress(task_id, 30, '片段裁剪完成', f'已裁剪 {len(segment_paths)} 个片段')
-                        if len(segment_paths) >= 2:
-                            # 目标时长规划后的普通片段同样不能使用重叠转场，否则会缩短成片。
+                        if any(overlaps):
+                            timeline = _render_remix_transitions(self.video_processor, segment_paths, timeline,
+                                                                 overlaps, merged_path, transition_style)
+                            transition_applied, transition_overlap = transition_style, sum(overlaps)
+                            merged_ok = True
+                        elif len(segment_paths) >= 2:
                             merged_ok = self.video_processor.merge_videos_with_transitions(
                                 segment_paths, str(merged_path), transition='cut', durations=segment_durations
                             )
@@ -666,6 +870,7 @@ class TaskService:
 
                     # 整段合并也必须先按目标时长规划和裁切，不能把超长或不足推迟到最终检查。
                     source_plan = []
+                    overlaps = []
                     remaining = target_duration
                     for source_path in abs_video_paths:
                         source_info = self.video_processor.get_video_info(source_path) or {}
@@ -674,11 +879,15 @@ class TaskService:
                             raise RuntimeError('无法读取源视频时长: %s' % source_path)
                         if remaining <= 0:
                             break
-                        use_duration = min(source_duration, remaining)
+                        overlap = planned_overlap(source_plan[-1][1], source_duration, remaining,
+                                                  source_plan[0][0]) if source_plan else 0.0
+                        use_duration = min(source_duration, remaining + overlap)
                         source_plan.append((source_path, use_duration))
-                        remaining -= use_duration
+                        overlaps.append(overlap)
+                        remaining -= use_duration - overlap
                     if remaining > 0.08:
-                        raise RuntimeError('整段素材总时长不足目标时长，拒绝重复、变速或定格补足')
+                        raise RuntimeError('整段素材扣除转场重叠后不足目标时长' if any(overlaps) else
+                                           '整段素材总时长不足目标时长，拒绝重复、变速或定格补足')
 
                     segments_dir = self.base_dir / 'temp' / 'remix_full_segments' / task_id
                     segments_dir.mkdir(parents=True, exist_ok=True)
@@ -692,7 +901,12 @@ class TaskService:
                             raise RuntimeError('整段素材裁切时长不符: %s' % source_path)
                         planned_paths.append(str(segment_path))
                         record_timeline(source_path, 0.0, use_duration)
-                    if len(planned_paths) == 1:
+                    if any(overlaps):
+                        timeline = _render_remix_transitions(self.video_processor, planned_paths, timeline,
+                                                             overlaps, merged_path, transition_style)
+                        transition_applied, transition_overlap = transition_style, sum(overlaps)
+                        merged_ok = True
+                    elif len(planned_paths) == 1:
                         merged_ok = self.video_processor.convert_video(planned_paths[0], str(merged_path))
                     else:
                         merged_ok = self.video_processor.merge_videos(planned_paths, str(merged_path))
@@ -793,17 +1007,45 @@ class TaskService:
 
             self._emit_progress(task_id, 90, '后期处理', '正在生成最终视频...')
 
-            # 获取输出视频信息
-            info = {}
-            try:
-                info = self.video_processor.get_video_info(str(final_path)) or {}
-            except Exception:
-                info = {}
+            final_path = _render_remix_output(final_path, output_dir / f'{task_id}_final.mp4', plan)
+            probe = _probe_remix_media(final_path)
+            container = probe.get('format') or {}
+            video = next((stream for stream in probe.get('streams', [])
+                          if stream.get('codec_type') == 'video'), {})
 
-            duration = float(info.get('duration') or 0)
-            if duration <= 0:
+            def positive_int(value):
+                try:
+                    number = int(value)
+                    return number if number > 0 else None
+                except (TypeError, ValueError):
+                    return None
+
+            fps = None
+            for rate in (video.get('avg_frame_rate'), video.get('r_frame_rate')):
+                try:
+                    value = float(Fraction(rate))
+                    if math.isfinite(value) and value > 0:
+                        fps = value
+                        break
+                except (TypeError, ValueError, ZeroDivisionError, OverflowError):
+                    continue
+            width, height = positive_int(video.get('width')), positive_int(video.get('height'))
+            if not all((width, height, fps, video.get('codec_name'))):
+                raise RuntimeError('无法读取成片实际视频流参数，拒绝将混剪任务标记为完成')
+            duration = float(container.get('duration') or 0)
+            if not math.isfinite(duration) or duration <= 0:
                 raise RuntimeError('无法读取成片实际时长，拒绝将混剪任务标记为完成')
-            size = int(info.get('size') or 0)
+            size = positive_int(container.get('size')) or 0
+            media_metadata = {
+                'width': width, 'height': height, 'fps': fps,
+                'codec': video['codec_name'], 'bitrate': positive_int(container.get('bit_rate')),
+                'video_bitrate': positive_int(video.get('bit_rate')),
+                'bgm_duration': _probe_audio_duration(applied_bgm_path),
+                'audio_duration': _probe_audio_duration(audio_paths[0]) if audio_paths else None,
+                'transition_applied': transition_applied or ('cut' if len(timeline) > 1 else 'none'),
+                'transition_overlap_seconds': transition_overlap,
+                'transition_warning': None,
+            }
             duration_tolerance_seconds = 0.35
             duration_delta_seconds = round(duration - target_duration, 3)
             duration_within_tolerance = abs(duration_delta_seconds) <= duration_tolerance_seconds
@@ -835,6 +1077,7 @@ class TaskService:
                 'duration_status': duration_status,
                 'duration_warnings': duration_warnings,
                 'size': size,
+                **media_metadata,
                 'video_count': len(abs_video_paths),
                 'mode': mode,
                 'duration_mode': duration_mode,
@@ -858,8 +1101,8 @@ class TaskService:
             if beat_remix_failure:
                 output_data['beat_remix_failure'] = beat_remix_failure
 
-            self._emit_progress(task_id, 100, '完成', f'视频生成完成，时长 {duration:.1f}秒')
             self.db_manager.update_task_status(task_id, 'completed', output_data=output_data)
+            self._emit_progress(task_id, 100, '完成', f'视频生成完成，时长 {duration:.1f}秒', media_metadata)
             checkpoint_service.mark_stage_completed(task_id, 'clip_plan', {'editing_mode': editing_mode})
             checkpoint_service.mark_stage_completed(task_id, 'video_compose', {'output_path': str(final_path)})
             checkpoint_service.mark_stage_completed(task_id, 'export', {'output_path': str(final_path)})

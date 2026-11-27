@@ -116,6 +116,7 @@ class RemixService:
         end = self._safe_float(item.get('end_time', item.get('end', item.get('source_end', end_default))), end_default)
         if end <= start:
             return None
+        cloud_score = self._safe_float(item.get('cloud_vision_score'), 50.0) / 100.0
         clip = dict(item)
         clip.update({
             'video_path': str(source),
@@ -124,7 +125,7 @@ class RemixService:
             'start_time': round(start, 3),
             'end_time': round(end, 3),
             'duration': round(end - start, 3),
-            'score': self._safe_float(item.get('score', item.get('shot_score', item.get('cloud_vision_score', 50.0) / 100.0)), 0.5),
+            'score': self._safe_float(item.get('score', item.get('shot_score', cloud_score)), 0.5),
             'source_index': int(item.get('source_index', source_index) or 0),
             'description': item.get('description') or item.get('scene_type') or item.get('type') or '智能镜头片段',
         })
@@ -1149,6 +1150,45 @@ class RemixService:
             logger.error(f'❗ 创建混剪方案失败: {e}', exc_info=True)
             raise
 
+    def _analyses_from_segment_pool(self, video_paths: List[str], segment_data: object) -> List[Dict]:
+        if not isinstance(segment_data, dict):
+            return []
+        shots = segment_data.get('shots') or segment_data.get('all_shots')
+        if not isinstance(shots, list) or not shots:
+            return []
+
+        requested = {}
+        for path in self._dedupe_video_paths(video_paths):
+            requested[self._remix_source_key(path)] = {
+                'path': path, 'source_index': len(requested), 'highlights': [],
+            }
+        for shot in shots:
+            if not isinstance(shot, dict):
+                continue
+            source = shot.get('source_video') or shot.get('video_path')
+            if not isinstance(source, str) or not source.strip():
+                continue
+            analysis = requested.get(self._remix_source_key(source))
+            if analysis is None:
+                return []
+            start = self._safe_float(shot.get('start_time', shot.get('start', 0.0)), math.nan)
+            end = self._safe_float(
+                shot.get('end_time', shot.get('end', start + self._safe_float(shot.get('duration')))),
+                math.nan,
+            )
+            if not (0 <= start < end < math.inf):
+                continue
+            analysis['highlights'].append({
+                **shot,
+                'start_time': start,
+                'end_time': end,
+                'type': shot.get('type', 'smart_shot'),
+                'description': shot.get('description') or shot.get('scene_type') or '智能镜头片段',
+            })
+
+        # 必须覆盖本次每个素材；不能仅凭其中一部分镜头跳过本地分析。
+        return list(requested.values()) if all(item['highlights'] for item in requested.values()) else []
+
     def process_remix(self, project_id: str, plan: Dict) -> str:
         """
         执行混剪处理
@@ -1168,46 +1208,17 @@ class RemixService:
             mode = (plan.get('mode') or plan.get('remix_mode') or 'general').lower()
             has_clips = bool((plan or {}).get('clips'))
             auto_highlight = bool((plan or {}).get('auto_highlight', mode != 'music'))
-            # 已提交的智能分割结果直接转为 clips，避免主任务再次进行场景检测。
-            segment_data = (plan or {}).get('segment_data')
-            if mode != 'music' and auto_highlight and isinstance(segment_data, dict) and not has_clips:
-                shots = segment_data.get('shots') or segment_data.get('all_shots') or []
-                if isinstance(shots, list):
-                    segment_clips = []
-                    for shot in shots:
-                        if not isinstance(shot, dict):
-                            continue
-                        try:
-                            start = float(shot.get('start_time', shot.get('start', 0.0)))
-                            end = float(shot.get('end_time', shot.get('end', start + float(shot.get('duration', 0.0)))) )
-                        except (TypeError, ValueError):
-                            continue
-                        source = shot.get('source_video') or shot.get('video_path')
-                        if source and end > start:
-                            segment_clips.append({
-                                'video_path': str(source), 'source_video': str(source),
-                                'start_time': start, 'end_time': end, 'duration': end - start,
-                                'type': shot.get('type', 'smart_shot'),
-                                'score': shot.get('score'), 'scene_type': shot.get('scene_type'),
-                                'description': shot.get('description') or shot.get('scene_type') or '智能镜头片段',
-                                'source_index': shot.get('source_index', 0),
-                            })
-                    if segment_clips:
-                        target_for_segments = self._require_target_duration(plan.get('target_duration_seconds', plan.get('target_duration')))
-                        plan['clips'] = self._select_coverage_remix_clips(
-                            segment_clips, target_for_segments, plan.get('style', 'dynamic')
-                        )
-                        has_clips = True
-                        logger.info('✅ 复用智能分割镜头池生成覆盖式混剪片段: %s -> %s', len(segment_clips), len(plan['clips']))
             if mode != 'music' and video_paths and not has_clips and auto_highlight:
-                scene_segmentation = plan.get('scene_segmentation', 'smart_shot')
-                smart_shot_split = bool(plan.get('smart_shot_split', True))
-                analyses = self.batch_analyze_videos(
-                    video_paths,
-                    scene_segmentation=scene_segmentation,
-                    smart_shot_split=smart_shot_split,
-                    vision_model=plan.get('vision_model'),
-                )
+                analyses = self._analyses_from_segment_pool(video_paths, plan.get('segment_data'))
+                if analyses:
+                    logger.info('复用本次素材的智能分割镜头池: %s 个素材', len(analyses))
+                else:
+                    analyses = self.batch_analyze_videos(
+                        video_paths,
+                        scene_segmentation=plan.get('scene_segmentation', 'smart_shot'),
+                        smart_shot_split=bool(plan.get('smart_shot_split', True)),
+                        vision_model=plan.get('vision_model'),
+                    )
                 cfg = {
                     'target_duration_seconds': plan.get('target_duration_seconds', plan.get('target_duration')),
                     'style': plan.get('style', 'dynamic'),
@@ -1220,9 +1231,10 @@ class RemixService:
                 remix_plan = self.create_remix_plan(analyses, cfg)
                 if not remix_plan.get('clips'):
                     raise RuntimeError('自动高光分析未生成可用片段，混剪任务未创建')
+                plan['clips'] = remix_plan['clips']
                 for key, value in remix_plan.items():
                     plan.setdefault(key, value)
-                logger.info('✅ 已根据本地分析结果自动生成混剪方案（clips）')
+                logger.info('✅ 已根据素材镜头自动生成混剪方案（clips）')
 
             # 创建任务
             task_id = self.task_service.create_remix_task(

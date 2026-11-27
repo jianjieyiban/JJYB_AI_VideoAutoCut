@@ -42,6 +42,17 @@ def test_universal_timing_is_consistent(clip, expected):
     assert project.duration == expected[1]
 
 
+def test_batch_exports_only_formats_with_required_tracks(tmp_path):
+    service = exporter.MultiFormatExporter()
+    results = service.export_all_formats(make_project(), str(tmp_path), ['premiere_xml', 'srt', 'ass'])
+    assert Path(results['premiere_xml']).is_file()
+    assert all(results[fmt].startswith('ERROR:') for fmt in ('srt', 'ass'))
+    assert not list(tmp_path.glob('*.srt'))
+    assert not list(tmp_path.glob('*.ass'))
+    empty = service.export_all_formats(exporter.TimelineProject(), str(tmp_path), ['edl', 'fcpxml', 'capcut'])
+    assert all(value.startswith('ERROR:') for value in empty.values())
+
+
 def test_windows_source_paths_use_valid_file_uris():
     assert exporter._to_file_url(r'C:\素材\剪辑 #1.mp4') == 'file://localhost/C:/%E7%B4%A0%E6%9D%90/%E5%89%AA%E8%BE%91%20%231.mp4'
 

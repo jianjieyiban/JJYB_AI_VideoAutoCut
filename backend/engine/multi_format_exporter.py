@@ -639,8 +639,19 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         results = {}
         safe_name = _sanitize_filename(project.project_name)
 
+        has_video = any(clip.source_path for track in project.tracks if track.track_type == 'video' for clip in track.clips)
+        has_media = has_video or any(clip.source_path for track in project.tracks if track.track_type == 'audio' for clip in track.clips)
+        has_subtitles = any(clip.text.strip() for track in project.tracks if track.track_type in ('subtitle', 'text') for clip in track.clips)
         for fmt in formats:
             try:
+                if fmt in ('srt', 'ass') and not has_subtitles:
+                    raise ValueError('时间线没有可导出的字幕')
+                if fmt == 'edl' and not has_video:
+                    raise ValueError('时间线没有可导出的视频轨')
+                if fmt in ('premiere_xml', 'fcpxml') and not has_media:
+                    raise ValueError('时间线没有可导出的视频或音频轨')
+                if fmt == 'capcut' and not (has_media or has_subtitles):
+                    raise ValueError('时间线没有可导出的轨道')
                 if fmt == 'premiere_xml':
                     path = os.path.join(output_dir, f'{safe_name}.xml')
                     results[fmt] = self.export_premiere_xml(project, path)
