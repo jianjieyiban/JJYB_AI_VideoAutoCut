@@ -5,6 +5,8 @@
 """
 
 import logging
+import math
+from copy import deepcopy
 from typing import Dict, Any, Optional, List
 import os
 import json
@@ -576,6 +578,61 @@ class CommentaryService:
             for voice in (voices or []) if isinstance(voice, dict)
         ]
 
+    @staticmethod
+    def _commentary_dict(value):
+        if isinstance(value, str):
+            value = json.loads(value) if value else {}
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _commentary_shots(shots):
+        if isinstance(shots, dict):
+            shots = next((shots[k] for k in ('shots', 'segments', 'scenes', 'clips')
+                          if isinstance(shots.get(k), list)), [])
+        return shots if isinstance(shots, list) else []
+
+    @classmethod
+    def _commentary_sync_options(cls, shots, target, plan):
+        def finite(value, default):
+            try:
+                value = float(value)
+                return value if math.isfinite(value) else default
+            except (TypeError, ValueError, OverflowError):
+                return default
+
+        mode = str(plan.get('mode', plan.get('original_audio_mode')) or 'ratio').lower()
+        mode = 'ratio' if mode == 'ratio' else 'interval'
+        ratio = finite(plan.get('target_ratio', plan.get('original_audio_ratio', 0.2)), None)
+        target = finite(target, 0)
+        return {
+            'shots': cls._commentary_shots(shots),
+            'target_duration_seconds': target if target > 0 else None,
+            'original_audio_plan': {
+                'enabled': plan.get('enabled') is True,
+                'mode': mode,
+                'target_ratio': max(0, min(1, ratio)) if mode == 'ratio' and ratio is not None else None,
+                'legacy_interval': max(1, int(finite(plan.get('legacy_interval', plan.get('original_clip_interval')), 3) or 3)),
+                'legacy_clip_duration': max(0.1, finite(plan.get('legacy_clip_duration', plan.get('original_clip_duration')), 3) or 3),
+                'volume': max(0, min(1, finite(plan.get('volume'), 0.2))),
+            },
+        }
+
+    @classmethod
+    def _commentary_config_sync_options(cls, config):
+        workbench = cls._commentary_dict(config.get('workbench'))
+        return cls._commentary_sync_options(
+            workbench.get('shot_segmentation'),
+            config.get('target_duration_seconds', config.get('target_duration')),
+            cls._commentary_dict(config.get('original_audio_plan')),
+        )
+
+    @classmethod
+    def _commentary_project_render_inputs(cls, config):
+        workbench = cls._commentary_dict(config.get('workbench'))
+        return (config.get('video_path'), config.get('script') or '', workbench.get('voice_segments'),
+                cls._commentary_dict(workbench.get('puppet_sync')).get('sync_id'),
+                cls._commentary_config_sync_options(config))
+
     def puppet_sync_commentary(self,
                                video_path: str,
                                shots: List[Dict],
@@ -623,8 +680,24 @@ class CommentaryService:
 
             v_path = v_path.resolve()
             source_stat = v_path.stat() if strict_timeline and render else None
-            if strict_timeline and render and (not project_id or not self.db_manager.get_project(project_id)):
-                raise ValueError('请先保存原创解说项目，再生成逐句同步成片')
+            if strict_timeline:
+                sync_options = self._commentary_sync_options(shots, target_duration_seconds, {
+                    'enabled': insert_original_audio, 'mode': original_audio_mode or 'interval',
+                    'target_ratio': original_audio_ratio, 'legacy_interval': original_clip_interval,
+                    'legacy_clip_duration': original_clip_duration, 'volume': original_audio_volume,
+                })
+                shots = sync_options['shots']
+                target_duration_seconds = sync_options['target_duration_seconds']
+                plan = sync_options['original_audio_plan']
+                original_audio_mode, original_audio_ratio = plan['mode'], plan['target_ratio']
+                original_clip_interval, original_clip_duration = plan['legacy_interval'], plan['legacy_clip_duration']
+                original_audio_volume, insert_original_audio = plan['volume'], plan['enabled']
+                if render:
+                    initial_project = self.db_manager.get_project(project_id) if project_id else None
+                    if not initial_project:
+                        raise ValueError('请先保存原创解说项目，再生成逐句同步成片')
+                    initial_inputs = deepcopy(self._commentary_project_render_inputs(
+                        self._commentary_dict(initial_project.get('config'))))
 
             # 复用 video_processor 自带的 ffprobe
             try:
@@ -962,16 +1035,12 @@ class CommentaryService:
                 try:
                     project = self.db_manager.get_project(project_id)
                     if project:
-                        def as_dict(value):
-                            if isinstance(value, dict):
-                                return value
-                            if isinstance(value, str):
-                                parsed = json.loads(value) if value else {}
-                                return parsed if isinstance(parsed, dict) else {}
-                            return {}
-                        config = as_dict(project.get('config'))
-                        result_data = as_dict(project.get('result'))
-                        workbench = as_dict(config.get('workbench'))
+                        config = self._commentary_dict(project.get('config'))
+                        if strict_timeline and render and initial_inputs != self._commentary_project_render_inputs(config):
+                            raise ValueError('工作台输入或同步设置已有修改，请重新生成逐句同步结果')
+                        config = dict(config)
+                        result_data = dict(self._commentary_dict(project.get('result')))
+                        workbench = dict(self._commentary_dict(config.get('workbench')))
                         workbench.update({
                             'voice_segments': json.loads(json.dumps(voices, ensure_ascii=False, default=str)),
                             'shot_segmentation': {'shots': json.loads(json.dumps(shots, ensure_ascii=False, default=str))},
@@ -1010,6 +1079,7 @@ class CommentaryService:
                                 'bgm_path': bgm_path,
                                 'voice_snapshot': self._commentary_voice_snapshot(voices),
                                 'script': config.get('script') or '',
+                                'sync_options': sync_options,
                             }
                         else:
                             result_data.pop('strict_commentary_render', None)
@@ -1180,6 +1250,8 @@ class CommentaryService:
                 if (saved.get('voice_snapshot') != self._commentary_voice_snapshot(workbench.get('voice_segments'))
                         or saved.get('script') != (project_config.get('script') or '')):
                     raise ValueError('文稿或配音已有修改，请重新生成逐句同步结果')
+                if saved.get('sync_options') != self._commentary_config_sync_options(project_config):
+                    raise ValueError('分镜或同步设置已有修改，或缺少原始设置快照，请重新生成逐句同步结果')
                 resolved_video = str(source)
                 resolved_timeline = saved['timeline']
                 resolved_bgm = saved.get('bgm_path') or ''

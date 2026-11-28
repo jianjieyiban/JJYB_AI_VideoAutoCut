@@ -36,7 +36,7 @@ class VideoClipper:
         # 检测FFmpeg
         self.ffmpeg_available = self._check_ffmpeg()
         if not self.ffmpeg_available:
-            raise RuntimeError("FFmpeg未安装或不可用，请先安装FFmpeg")
+            raise RuntimeError("FFmpeg is not installed or unavailable; please install FFmpeg first")
 
         # 检测硬件加速
         self.hwaccel_type = self._detect_hardware_acceleration()
@@ -53,6 +53,7 @@ class VideoClipper:
         try:
             result = subprocess.run(
                 ["ffmpeg", "-version"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=5
@@ -129,6 +130,7 @@ class VideoClipper:
 
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=10
             )
@@ -207,7 +209,7 @@ class VideoClipper:
         """
         parts = timestamp.split('-')
         if len(parts) != 2:
-            raise ValueError(f"无效的时间戳格式: {timestamp}")
+            raise ValueError(f"Invalid timestamp format: {timestamp}")
 
         start_time = parts[0].strip()
         end_time = parts[1].strip()
@@ -240,7 +242,7 @@ class VideoClipper:
                    -c:v h264_nvenc -cq 23 -c:a aac output.mp4
         """
         if not os.path.exists(input_video):
-            raise FileNotFoundError(f"输入视频不存在: {input_video}")
+            raise FileNotFoundError(f"Input video not found: {input_video}")
 
         # 创建输出目录
         output_dir = os.path.dirname(output_video)
@@ -267,6 +269,7 @@ class VideoClipper:
 
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=300  # 5分钟超时
@@ -275,18 +278,18 @@ class VideoClipper:
             if result.returncode != 0:
                 logger.error(f"❌ FFmpeg执行失败")
                 logger.error(f"错误输出: {result.stderr}")
-                raise RuntimeError(f"视频剪辑失败: {result.stderr}")
+                raise RuntimeError(f"Video clipping failed: {result.stderr}")
 
             if os.path.exists(output_video):
                 file_size = os.path.getsize(output_video) / (1024 * 1024)  # MB
                 logger.success(f"✅ 视频剪辑完成: {output_video} ({file_size:.2f}MB)")
                 return output_video
             else:
-                raise RuntimeError("输出视频文件未生成")
+                raise RuntimeError("Output video file was not generated")
 
         except subprocess.TimeoutExpired:
             logger.error("❌ FFmpeg执行超时")
-            raise RuntimeError("视频剪辑超时")
+            raise RuntimeError("Video clipping timed out")
         except Exception as e:
             logger.error(f"❌ 视频剪辑异常: {e}")
             raise
@@ -361,7 +364,7 @@ class VideoClipper:
             剪辑后的视频路径列表
         """
         if not os.path.exists(input_video):
-            raise FileNotFoundError(f"输入视频不存在: {input_video}")
+            raise FileNotFoundError(f"Input video not found: {input_video}")
 
         os.makedirs(output_dir, exist_ok=True)
 
@@ -424,7 +427,7 @@ class VideoClipper:
             合并后的视频路径
         """
         if not clip_paths:
-            raise ValueError("视频片段列表为空")
+            raise ValueError("Video clip list is empty")
 
         logger.info(f"🔗 开始合并{len(clip_paths)}个视频片段")
 
@@ -439,7 +442,7 @@ class VideoClipper:
                 for clip_path in clip_paths:
                     abs_path = os.path.abspath(clip_path).replace('\\', '/')
                     if '\n' in abs_path or '\r' in abs_path:
-                        raise ValueError('视频片段路径不能包含换行符')
+                        raise ValueError('Video clip paths must not contain newline characters')
                     escaped_path = abs_path.replace("'", "'\\''")
                     f.write(f"file '{escaped_path}'\n")
 
@@ -460,6 +463,7 @@ class VideoClipper:
 
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=300
@@ -467,14 +471,14 @@ class VideoClipper:
 
             if result.returncode != 0:
                 logger.error(f"❌ 视频合并失败: {result.stderr}")
-                raise RuntimeError(f"视频合并失败: {result.stderr}")
+                raise RuntimeError(f"Video merging failed: {result.stderr}")
 
             if os.path.exists(output_video):
                 file_size = os.path.getsize(output_video) / (1024 * 1024)
                 logger.success(f"✅ 视频合并完成: {output_video} ({file_size:.2f}MB)")
                 return output_video
             else:
-                raise RuntimeError("合并后的视频文件未生成")
+                raise RuntimeError("Merged video file was not generated")
 
         finally:
             # 清理临时文件
@@ -500,7 +504,7 @@ class VideoClipper:
                 }
         """
         if not os.path.exists(video_path):
-            raise FileNotFoundError(f"视频文件不存在: {video_path}")
+            raise FileNotFoundError(f"Video file not found: {video_path}")
 
         cmd = [
             "ffprobe",
@@ -515,13 +519,14 @@ class VideoClipper:
         try:
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=30
             )
 
             if result.returncode != 0:
-                raise RuntimeError(f"ffprobe执行失败: {result.stderr}")
+                raise RuntimeError(f"ffprobe failed: {result.stderr}")
 
             data = json.loads(result.stdout)
 

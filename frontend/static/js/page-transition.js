@@ -41,6 +41,7 @@
     }
 
     function handleLinkHover(event) {
+        if (!(event.target instanceof Element)) return;
         const link = event.target.closest('a[href]');
         if (!link || link.target === '_blank' || link.hasAttribute('download')) return;
 

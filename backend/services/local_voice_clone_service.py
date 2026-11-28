@@ -113,7 +113,7 @@ class LocalVoiceCloneService:
 
     def status(self):
         python_command, python_detail = self._python_command()
-        source_ready = (self.model_dir / "indextts").is_dir()
+        source_ready = (self.model_dir / "indextts" / "infer_v2.py").is_file()
         model_checks = self._model_checks()
         model_weights_ready = model_checks["directory"] and model_checks["required_files"]
         runtime_ready = self._runtime_available(python_command)
@@ -145,10 +145,10 @@ class LocalVoiceCloneService:
         }
         if not python_command:
             result["reason"] = python_detail
+        elif not source_ready:
+            result["reason"] = "IndexTTS2 官方源码不完整，缺少 models/index-tts/indextts/infer_v2.py"
         elif not runtime_ready:
             result["reason"] = "外部 Python 3.10 缺少或无法加载 IndexTTS2 运行依赖"
-        elif not source_ready:
-            result["reason"] = "未检测到 models/index-tts 官方源码"
         elif not model_weights_ready:
             result["reason"] = "未检测到完整的 models/index-tts/checkpoints 模型文件"
         elif not model_checks["auxiliary_cache"]:

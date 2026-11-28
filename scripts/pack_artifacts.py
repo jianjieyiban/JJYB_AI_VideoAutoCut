@@ -10,6 +10,7 @@
       --linux r'\\\\wsl.localhost\\<wsl-distro>\\home\\<user>\\jjyb\\dist\\jjyb-ai-smartcut'
 """
 import argparse
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -27,9 +28,14 @@ def pack_zip(onedir: Path, out: Path) -> None:
 
 def pack_targz(onedir: Path, out: Path) -> None:
     entries = [f for f in sorted(onedir.rglob("*")) if f.is_file() or f.is_symlink()]
+    def executable_mode(info):
+        if info.name in {"jjyb-ai-smartcut", "_internal/ffmpeg/ffmpeg", "_internal/ffmpeg/ffprobe"}:
+            info.mode = 0o755
+        return info
+
     with tarfile.open(out, "w:gz") as t:
         for f in entries:
-            t.add(f, arcname=f.relative_to(onedir).as_posix())
+            t.add(f, arcname=f.relative_to(onedir).as_posix(), filter=executable_mode)
     print(f"packed {len(entries)} entries -> {out.name} ({out.stat().st_size/1e6:.1f} MB)")
 
 
@@ -59,5 +65,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    import sys
     sys.exit(main())

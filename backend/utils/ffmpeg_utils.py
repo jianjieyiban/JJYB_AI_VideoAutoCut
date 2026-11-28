@@ -4,6 +4,7 @@ FFmpeg Utils - FFmpeg 工具函数
 提供 FFmpeg/FFprobe 检测、版本验证、错误处理等功能
 """
 
+import re
 import shutil
 import subprocess
 import logging
@@ -39,17 +40,12 @@ FFMPEG_CANDIDATE_PATHS = [
 MIN_VERSION = (4, 0, 0)
 
 
-def _parse_version(version_str: str) -> Tuple[int, ...]:
-    """解析 FFmpeg 版本字符串"""
-    import re
-    # 匹配 "ffmpeg version X.Y.Z" 或 "X.Y.Z"
-    match = re.search(r'(\d+)\.(\d+)(?:\.(\d+))?', version_str)
+def _parse_version(version_str: str) -> Optional[Tuple[int, ...]]:
+    """只解析正式版本号，不把 Git 构建后缀中的数字当作版本。"""
+    match = re.match(r'n?(\d+)\.(\d+)(?:\.(\d+))?(?=$|[-+~])', version_str)
     if match:
-        major = int(match.group(1))
-        minor = int(match.group(2))
-        patch = int(match.group(3)) if match.group(3) else 0
-        return (major, minor, patch)
-    return (0, 0, 0)
+        return tuple(int(part or 0) for part in match.groups())
+    return None
 
 
 def find_ffmpeg() -> FFmpegInfo:
@@ -97,7 +93,11 @@ def find_ffmpeg() -> FFmpegInfo:
             
             # 检查版本是否满足最低要求
             parsed = _parse_version(result.version)
-            if parsed < MIN_VERSION:
+            codec_major = version_info.get('libavcodec_major')
+            if parsed is None and codec_major is None:
+                result.error = f'无法确认 FFmpeg 是否满足最低版本要求: {result.version}'
+                logger.warning(result.error)
+            elif (parsed < MIN_VERSION if parsed is not None else codec_major < 58):
                 result.error = (
                     f'FFmpeg 版本过低: {result.version}，最低要求: {".".join(map(str, MIN_VERSION))}\n'
                     f'请升级 FFmpeg: https://ffmpeg.org/download.html'
@@ -123,11 +123,12 @@ def get_ffmpeg_version(ffmpeg_path: Optional[str] = None) -> Optional[Dict]:
     Returns:
         版本信息字典
     """
-    cmd = [ffmpeg_path] if ffmpeg_path else ['ffmpeg', '-version']
+    cmd = [ffmpeg_path or 'ffmpeg', '-version']
     
     try:
         proc = subprocess.run(
-            cmd + ['-version'],
+            cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             timeout=30
@@ -137,9 +138,10 @@ def get_ffmpeg_version(ffmpeg_path: Optional[str] = None) -> Optional[Dict]:
             output = proc.stdout
             # 解析版本
             version_line = output.split('\n')[0] if output else ''
-            import re
             match = re.search(r'ffmpeg version ([^\s]+)', version_line)
             version = match.group(1) if match else 'unknown'
+            # FFmpeg 4.0 starts at libavcodec major 58; use the runtime library for Git builds.
+            codec = re.search(r'^libavcodec\s+\d+\.\s*\d+\.\s*\d+\s*/\s*(\d+)\.', output, re.M)
             
             # 解析支持的编解码器
             codecs = []
@@ -154,6 +156,7 @@ def get_ffmpeg_version(ffmpeg_path: Optional[str] = None) -> Optional[Dict]:
             
             return {
                 'version': version,
+                'libavcodec_major': int(codec.group(1)) if codec else None,
                 'full_output': output[:500],  # 限制长度
                 'supported_codecs': codecs,
             }

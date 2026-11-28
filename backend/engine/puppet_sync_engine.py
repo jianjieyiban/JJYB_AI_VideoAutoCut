@@ -1350,7 +1350,7 @@ class PuppetSyncEngine:
                 filters.append(dedup_filters)
             if strategy in {'slow_down', 'freeze'}:
                 filters.extend(['settb=AVTB', f'setpts=PTS/{speed:.12g}'])
-            filters.append(f'fps={STRICT_TIMELINE_FPS}:round=up:eof_action=pass')
+            filters.append(f'fps={STRICT_TIMELINE_FPS}:round=near:eof_action=pass')
             if strategy == 'freeze' and freeze_dur > 0:
                 filters.append(f'tpad=stop_mode=clone:stop_duration={freeze_dur:.9g}')
             if canvas:

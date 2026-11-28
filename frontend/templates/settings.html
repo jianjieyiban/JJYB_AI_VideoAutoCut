@@ -4658,7 +4658,7 @@
             var loading = showLoading();
             apiRequest('/api/settings', 'GET', {}, function(data) {
                 hideLoading(loading);
-                applySettings(data);
+                applySettings(data.data);
             }, function(error) {
                 hideLoading(loading);
                 layer.msg('加载设置失败', {icon: 2});

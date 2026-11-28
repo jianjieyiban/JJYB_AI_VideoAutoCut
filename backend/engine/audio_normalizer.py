@@ -73,6 +73,7 @@ class AudioNormalizer:
 
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -182,6 +183,7 @@ class AudioNormalizer:
 
             analyze_result = subprocess.run(
                 analyze_cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -229,6 +231,7 @@ class AudioNormalizer:
 
             normalize_result = subprocess.run(
                 normalize_cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 check=False,

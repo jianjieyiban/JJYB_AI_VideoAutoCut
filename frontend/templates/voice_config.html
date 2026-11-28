@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en-US">
+<html lang="zh-CN">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AI语音配置 - JJYB_AI智剪</title>
+    <title>旧版语音训练参数（仅供参考） - JJYB_AI智剪</title>
     <!-- 主题同步：必须在其他样式之前加载，以避免主题闪烁 -->
     <script src="{{ url_for('static', filename='js/theme-sync.js') }}"></script>
     <script src="{{ url_for('static', filename='js/i18n.js') }}" defer></script>
@@ -47,6 +47,7 @@
 
         .top-nav {
             display: flex;
+            flex-wrap: wrap;
             gap: 15px;
             margin-bottom: 30px;
             animation: fadeInDown 0.6s ease 0.1s both;
@@ -241,60 +242,13 @@
             flex: 1;
         }
 
-        .action-buttons {
-            display: flex;
-            gap: 15px;
-            margin-top: 30px;
-            padding-top: 20px;
-            border-top: 2px solid #f0f0f0;
+        fieldset.config-grid {
+            border: 0;
+            min-width: 0;
         }
 
-        .btn {
-            flex: 1;
-            padding: 14px 28px;
-            border: none;
-            border-radius: 12px;
-            font-size: 15px;
-            font-weight: 600;
-            cursor: pointer;
-            transition: all 0.3s ease;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            gap: 10px;
-        }
-
-        .btn-primary {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            box-shadow: 0 4px 15px rgba(102, 126, 234, 0.4);
-        }
-
-        .btn-primary:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 6px 20px rgba(102, 126, 234, 0.5);
-        }
-
-        .btn-secondary {
-            background: #e2e8f0;
-            color: #4a5568;
-        }
-
-        .btn-secondary:hover {
-            background: #cbd5e0;
-            transform: translateY(-2px);
-        }
-
-        .status-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-            padding: 6px 12px;
-            background: rgba(52, 211, 153, 0.1);
-            color: #10b981;
-            border-radius: 20px;
-            font-size: 12px;
-            font-weight: 500;
+        fieldset:disabled :is(select, input, button, label) {
+            cursor: default;
         }
 
         @keyframes fadeInDown {
@@ -342,8 +296,9 @@
 </head>
 <body>
     <div class="page-header">
-        <h1><i class="fas fa-microphone-alt"></i> AI语音配置中心</h1>
-        <p>高级语音合成参数配置 - 专业级音质控制</p>
+        <h1><i class="fas fa-microphone-alt"></i> 旧版语音训练参数</h1>
+        <p>此页仅展示旧版参数示例，未接入训练服务，不支持训练、保存、测试或重置。</p>
+        <p>请在系统设置中配置语音服务，或前往 AI 配音试听。文字转语音（TTS）不是语音训练。</p>
     </div>
 
     <div class="container">
@@ -355,14 +310,13 @@
             <a href="/settings" class="nav-btn">
                 <i class="fas fa-cog"></i> 系统设置
             </a>
-            <div style="flex: 1"></div>
-            <div class="status-badge">
-                <i class="fas fa-check-circle"></i> 配置已保存
-            </div>
+            <a href="/voiceover" class="nav-btn">
+                <i class="fas fa-headphones"></i> AI 配音试听
+            </a>
         </div>
 
         <!-- 配置卡片网格 -->
-        <div class="config-grid">
+        <fieldset class="config-grid" disabled aria-label="旧版语音训练参数示例">
 
             <!-- 说话人嵌入配置 -->
             <div class="config-card">
@@ -637,44 +591,7 @@
                 </div>
             </div>
 
-        </div>
-
-        <!-- 底部操作按钮 -->
-        <div class="config-card" style="margin-top: 25px;">
-            <div class="action-buttons">
-                <button class="btn btn-secondary">
-                    <i class="fas fa-undo"></i>
-                    恢复默认
-                </button>
-                <button class="btn btn-secondary">
-                    <i class="fas fa-vial"></i>
-                    测试配置
-                </button>
-                <button class="btn btn-primary">
-                    <i class="fas fa-save"></i>
-                    保存配置
-                </button>
-            </div>
-        </div>
+        </fieldset>
     </div>
-
-    <script>
-        // 保存配置
-        document.querySelector('.btn-primary').addEventListener('click', function() {
-            alert('✅ 配置已保存成功！');
-        });
-
-        // 测试配置
-        document.querySelectorAll('.btn-secondary')[1].addEventListener('click', function() {
-            alert('🧪 正在测试配置...');
-        });
-
-        // 恢复默认
-        document.querySelectorAll('.btn-secondary')[0].addEventListener('click', function() {
-            if (confirm('确定要恢复默认配置吗？')) {
-                alert('✅ 已恢复默认配置！');
-            }
-        });
-    </script>
 </body>
 </html>

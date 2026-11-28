@@ -969,6 +969,10 @@
             var isFavorite = favorites.indexOf(project.id) >= 0;
 
             switch(project.status) {
+                case 'draft':
+                    statusClass = 'status-pending';
+                    statusText = '草稿';
+                    break;
                 case 'pending':
                     statusClass = 'status-pending';
                     statusText = '等待中';

@@ -69,7 +69,11 @@ class VideoAnalyzer:
                 - frame_path: 帧图片保存路径
         """
         if not os.path.exists(video_path):
-            raise FileNotFoundError(f"视频文件不存在: {video_path}")
+            raise FileNotFoundError(
+                f"Source video file does not exist on this machine: {video_path}. "
+                "If the executor runs remotely (e.g. a cloud agent), provide a "
+                "hosted download URL (https://...) or upload the file first."
+            )
 
         logger.info(f"开始提取关键帧: {video_path}")
         logger.info(f"  间隔: {interval_seconds}秒")
@@ -78,7 +82,7 @@ class VideoAnalyzer:
         # 打开视频
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
-            raise ValueError(f"无法打开视频文件: {video_path}")
+            raise ValueError(f"Cannot open video file: {video_path}")
 
         # 获取视频信息
         fps = cap.get(cv2.CAP_PROP_FPS)
@@ -115,7 +119,11 @@ class VideoAnalyzer:
                     # 保存帧图片
                     frame_filename = f"frame_{extracted_count:04d}_{timestamp_str.replace(':', '-')}.jpg"
                     frame_path = frames_dir / frame_filename
-                    cv2.imwrite(str(frame_path), frame)
+                    # cv2.imwrite 在 Windows 上无法写入含非 ASCII 字符的路径且只返回 False，改为编码后自行写盘
+                    encoded_ok, encoded = cv2.imencode('.jpg', frame)
+                    if not encoded_ok:
+                        raise RuntimeError(f"关键帧编码失败: {frame_filename}")
+                    frame_path.write_bytes(encoded.tobytes())
 
                     # 记录关键帧信息
                     key_frame_info = {

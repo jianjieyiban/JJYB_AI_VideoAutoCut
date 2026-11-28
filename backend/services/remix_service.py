@@ -618,13 +618,18 @@ class RemixService:
                 raise RuntimeError('无法读取候选镜头代表帧')
             temp_dir = PROJECT_ROOT / 'output' / 'tmp'
             temp_dir.mkdir(parents=True, exist_ok=True)
+            encoded, image = cv2.imencode('.jpg', frame)
+            if not encoded:
+                raise RuntimeError('无法编码候选镜头临时帧')
             with tempfile.NamedTemporaryFile(
                 suffix='.jpg', prefix='remix_vision_', dir=str(temp_dir), delete=False
             ) as temp_file:
                 image_path = Path(temp_file.name)
-            if not cv2.imwrite(str(image_path), frame):
+            try:
+                image_path.write_bytes(image.tobytes())
+            except OSError:
                 image_path.unlink(missing_ok=True)
-                raise RuntimeError('无法写入候选镜头临时帧')
+                raise
             return image_path
         finally:
             capture.release()

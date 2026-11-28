@@ -9382,7 +9382,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
         }
 
         // 目标时长选择逻辑（原创解说）
-        function updateCommentaryDurationUI(){
+        function updateCommentaryDurationUI(restoredTarget){
             const modeSel = document.getElementById('durationModeCommentary');
             const customInput = document.getElementById('customDurationCommentary');
             const hint = document.getElementById('sourceDurationHintCommentary');
@@ -9435,6 +9435,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 }
             }
 
+            if (restoredTarget !== undefined) target = restoredTarget;
             window.commentaryTargetSeconds = target;
             if (hint) {
                 if (src <= 0) {
@@ -11124,17 +11125,28 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 }
             }
         }
-        function commentaryOriginalAudioPayload() {
-            const modeEl = document.getElementById('commentaryOriginalAudioMode');
-            const mode = modeEl ? modeEl.value : 'ratio';
-            const ratioEl = document.getElementById('commentaryOriginalAudioRatio');
-            const ratio = ratioEl ? Math.max(0, Math.min(100, Number(ratioEl.value) || 0)) : 20;
+        function commentarySyncOptions() {
+            const value = id => document.getElementById(id)?.value;
+            const number = (raw, fallback) => raw != null && Number.isFinite(Number(raw)) ? Number(raw) : fallback;
+            const mode = value('commentaryOriginalAudioMode') === 'interval' ? 'interval' : 'ratio';
+            const target = number(window.commentaryTargetSeconds, 0);
             return {
-                original_audio_mode: mode,
-                original_audio_ratio: mode === 'ratio' ? ratio / 100 : null,
-                original_clip_interval: Number(document.getElementById('commentaryOriginalClipInterval').value) || 3,
-                original_clip_duration: Number(document.getElementById('commentaryOriginalClipDuration').value) || 3.0
+                shots: commentaryBindingShots(),
+                target_duration_seconds: target > 0 ? target : null,
+                original_audio_plan: {
+                    enabled: document.getElementById('commentaryInsertOriginalAudio')?.checked === true,
+                    mode,
+                    target_ratio: mode === 'ratio' ? Math.min(100, Math.max(0, number(value('commentaryOriginalAudioRatio'), 20))) / 100 : null,
+                    legacy_interval: Math.max(1, Math.trunc(number(value('commentaryOriginalClipInterval'), 3) || 3)),
+                    legacy_clip_duration: Math.max(0.1, number(value('commentaryOriginalClipDuration'), 3) || 3),
+                    volume: Math.min(100, Math.max(0, number(value('originalVolume'), 20))) / 100
+                }
             };
+        }
+
+        function serializeCommentarySyncInput(value) {
+            return JSON.stringify(value, (_, item) => item && typeof item === 'object' && !Array.isArray(item)
+                ? Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]])) : item);
         }
 
         window._psSegmentTaskId = window._psSegmentTaskId || null;
@@ -12046,12 +12058,13 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             return currentProjectId;
         }
 
-        function commentarySyncInputKey() {
-            return JSON.stringify([
-                window.currentProjectId || '', window.uploadedVideoPath || '',
+        function commentarySyncInputKey(options = commentarySyncOptions(), projectId = window.currentProjectId || '') {
+            return serializeCommentarySyncInput([
+                projectId, window.uploadedVideoPath || '',
                 (document.getElementById('script') || {}).value || '',
                 (window.psVoicesData || []).map(s => [s.id, s.text, s.revision, s.scene_id, s.start_time, s.end_time, s.source_video,
-                    s.voice_path || s.audio_path || s.audio_url || '', s.duration || s.duration_seconds || 0, s.volume ?? 1, isReadyVoiceSegment(s)])
+                    s.voice_path || s.audio_path || s.audio_url || '', s.duration || s.duration_seconds || 0, s.volume ?? 1, isReadyVoiceSegment(s)]),
+                options
             ]);
         }
         function getCurrentCommentarySync() {
@@ -12079,13 +12092,15 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 Notification.warning(`拟人化精剪需要全部配音就绪：当前 ${readyVoiceCount}/${voiceSegments.length} 段可用。请先批量重试或单段重录。`);
                 return;
             }
-            const shots = commentaryBindingShots();
-            if (!shots.length) { Notification.warning('请先完成智能镜头分割，再为解说段绑定来源'); return; }
+            const options = JSON.parse(JSON.stringify(commentarySyncOptions()));
+            if (!options.shots.length) { Notification.warning('请先完成智能镜头分割，再为解说段绑定来源'); return; }
             const unbound = voiceSegments.findIndex(s => !s.text.trim() || !isCommentarySegmentBound(s, videoPath));
             if (unbound !== -1) {
                 Notification.warning(`第 ${unbound + 1} 段缺少有效正文或画面来源。请在 AI 语音合成区为该段选择镜头并点击「确认绑定」，或删除不需要的段。`);
                 return;
             }
+            const initialKey = commentarySyncInputKey(options, '');
+            const voices = JSON.parse(JSON.stringify(voiceSegments));
             window.psSyncRunning = true;
             invalidateCommentarySync();
             const generation = window.psSyncGeneration;
@@ -12095,32 +12110,45 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             try {
                 const projectId = await ensureCommentaryProject();
                 if (window.psSyncGeneration !== generation) return;
-                const inputKey = commentarySyncInputKey();
-                if (!await saveCommentaryWorkbenchState()) throw new Error('工作台保存失败，未开始同步');
-                if (window.psSyncGeneration !== generation || inputKey !== commentarySyncInputKey()) return;
-                const body = {
+                if (initialKey !== commentarySyncInputKey(commentarySyncOptions(), '')) {
+                    invalidateCommentarySync('同步设置已有修改，请重新同步。');
+                    return;
+                }
+                const inputKey = commentarySyncInputKey(options, projectId);
+                const stillCurrent = () => {
+                    if (window.psSyncGeneration !== generation) return false;
+                    if (inputKey === commentarySyncInputKey()) return true;
+                    invalidateCommentarySync('同步设置已有修改，请重新同步。');
+                    return false;
+                };
+                if (!await saveCommentaryWorkbenchState(options)) throw new Error('工作台保存失败，未开始同步');
+                if (!stillCurrent()) return;
+                const plan = options.original_audio_plan;
+                const res = await API.post('/api/commentary/puppet-sync', {
                     strict_timeline: true,
                     video_path: videoPath,
                     project_id: projectId,
-                    voices: voiceSegments,
-                    shots: shots,
-                    insert_original_audio: document.getElementById('commentaryInsertOriginalAudio') ? document.getElementById('commentaryInsertOriginalAudio').checked : false,
-                    original_audio_volume: Number(document.getElementById('originalVolume') ? document.getElementById('originalVolume').value : 20) / 100,
-                    target_duration_seconds: window.commentaryTargetSeconds || null,
-                    ...commentaryOriginalAudioPayload()
-                };
-                const res = await API.post('/api/commentary/puppet-sync', body);
-                if (window.psSyncGeneration !== generation || inputKey !== commentarySyncInputKey()) return;
+                    voices,
+                    shots: options.shots,
+                    insert_original_audio: plan.enabled,
+                    original_audio_volume: plan.volume,
+                    original_audio_mode: plan.mode,
+                    original_audio_ratio: plan.target_ratio,
+                    original_clip_interval: plan.legacy_interval,
+                    original_clip_duration: plan.legacy_clip_duration,
+                    target_duration_seconds: options.target_duration_seconds
+                });
+                if (!stillCurrent()) return;
                 const syncData = res?.code === 0 ? res.data : null;
                 if (syncData?.strict_timeline === true && typeof syncData.sync_id === 'string' && syncData.sync_id.trim() &&
                     Array.isArray(syncData.timeline) && syncData.timeline.length) {
                     window.psSyncData = syncData;
                     window.psSyncInputKey = inputKey;
-                    if (!await saveCommentaryWorkbenchState()) {
+                    if (!await saveCommentaryWorkbenchState(options)) {
                         if (window.psSyncGeneration === generation) invalidateCommentarySync();
                         throw new Error('同步已生成，但工作台保存失败，请重新同步');
                     }
-                    if (!getCurrentCommentarySync()) return;
+                    if (!stillCurrent()) return;
                     if (resultEl) {
                         let html = `<div style="color:#10b981;">✅ 同步完成：${syncData.timeline.length} 段时间线</div>`;
                         const targetDuration = Number(syncData.target_duration_seconds);
@@ -12241,23 +12269,23 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             if (btn) btn.disabled = false;
         }
 
-        async function saveCommentaryWorkbenchState() {
-            if (!window.currentProjectId) return false;
+        async function saveCommentaryWorkbenchState(options = commentarySyncOptions()) {
+            const projectId = window.currentProjectId;
+            if (!projectId) return false;
             try {
+                const sync = getCurrentCommentarySync();
                 const baseConfig = (window.__currentCommentaryProject && window.__currentCommentaryProject.config) || {};
                 const config = Object.assign({}, baseConfig, {
                     video_path: window.uploadedVideoPath || baseConfig.video_path || '',
                     source_duration_seconds: window.sourceDurationSecondsCommentary || baseConfig.source_duration_seconds || null,
-                    target_duration_seconds: window.commentaryTargetSeconds || baseConfig.target_duration_seconds || null,
+                    target_duration_seconds: options.target_duration_seconds,
                     script: document.getElementById('script')?.value ?? baseConfig.script ?? '',
                     voice: window.selectedCommentaryVoice || baseConfig.voice || '',
                     tts_engine: window.selectedTTSEngine || baseConfig.tts_engine || '',
                     voice_config: Object.assign({}, baseConfig.voice_config || {}, {
                         fallback_policy: (document.getElementById('psFallbackPolicy') || {}).value || (baseConfig.voice_config || {}).fallback_policy || 'auto_fallback'
                     }),
-                    original_audio_plan: Object.assign({}, baseConfig.original_audio_plan || {}, commentaryOriginalAudioPayload(), {
-                        volume: Number((document.getElementById('originalVolume') || {}).value || 20) / 100
-                    }),
+                    original_audio_plan: options.original_audio_plan,
                     flower_config: window.commentaryFlowerConfig || baseConfig.flower_config || null,
                     aigc_config: window.commentaryAigcConfig || baseConfig.aigc_config || null,
                     narration_style: window.commentarySpeechRate ? { speech_rate: window.commentarySpeechRate } : (baseConfig.narration_style || null),
@@ -12266,12 +12294,12 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     curated_config: window.commentaryCuratedConfig || baseConfig.curated_config || null,
                     workbench: Object.assign({}, baseConfig.workbench || {}, {
                         voice_segments: window.psVoicesData || [],
-                        shot_segmentation: window.psSegmentData || {},
-                        puppet_sync: window.psSyncData || {},
-                        puppet_sync_input_key: window.psSyncInputKey || null
+                        shot_segmentation: { ...window.psSegmentData, shots: options.shots },
+                        puppet_sync: sync || {},
+                        puppet_sync_input_key: null
                     })
                 });
-                const res = await fetch(`/api/projects/${window.currentProjectId}`, {
+                const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`, {
                     method: 'PUT',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ config: config })
@@ -12282,7 +12310,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 }
                 const updatedProject = (resJson && resJson.data) ? resJson.data : resJson;
                 if (!updatedProject || !updatedProject.id) throw new Error('未返回保存后的项目');
-                window.__currentCommentaryProject = updatedProject;
+                if (window.currentProjectId === projectId) window.__currentCommentaryProject = updatedProject;
                 return true;
             } catch (e) {
                 Notification.error('保存工作台状态失败: ' + e.message);
@@ -12326,12 +12354,15 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 }
 
                 // 目标时长
-                const targetDur = config.target_duration_seconds || config.target_duration;
-                if (targetDur) {
-                    window.sourceDurationSecondsCommentary = config.source_duration_seconds || 0;
-                    window.commentaryTargetSeconds = targetDur;
-                    updateCommentaryDurationUI();
-                }
+                const targetDur = Number(Object.hasOwn(config, 'target_duration_seconds') ? config.target_duration_seconds : config.target_duration);
+                const target = Number.isFinite(targetDur) && targetDur > 0 ? targetDur : null;
+                window.sourceDurationSecondsCommentary = config.source_duration_seconds || 0;
+                window.commentaryTargetSeconds = target;
+                const durationModeEl = document.getElementById('durationModeCommentary');
+                const customDurationEl = document.getElementById('customDurationCommentary');
+                if (durationModeEl) durationModeEl.value = 'custom';
+                if (customDurationEl) customDurationEl.value = target ?? '';
+                updateCommentaryDurationUI(target);
 
                 // 文案
                 const script = config.script ?? result.script ?? '';
@@ -12389,13 +12420,17 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 const intervalEl = document.getElementById('commentaryOriginalClipInterval');
                 const durEl = document.getElementById('commentaryOriginalClipDuration');
                 const insertEl = document.getElementById('commentaryInsertOriginalAudio');
-                const planMode = plan.mode || plan.original_audio_mode || 'ratio';
-                const planRatio = plan.target_ratio != null ? plan.target_ratio : plan.original_audio_ratio;
+                const planMode = plan.mode ?? plan.original_audio_mode ?? 'ratio';
+                const planRatio = plan.target_ratio ?? plan.original_audio_ratio ?? 0.2;
+                const volumeEl = document.getElementById('originalVolume');
+                const volumeValueEl = document.getElementById('originalVolumeValue');
                 if (modeEl) modeEl.value = planMode;
-                if (ratioEl && planRatio != null) ratioEl.value = planRatio <= 1 ? Math.round(planRatio * 100) : planRatio;
-                if (intervalEl && plan.legacy_interval) intervalEl.value = plan.legacy_interval;
-                if (durEl && plan.legacy_clip_duration) durEl.value = plan.legacy_clip_duration;
-                if (insertEl) insertEl.checked = !!(plan.enabled || plan.original_audio_mode);
+                if (ratioEl) ratioEl.value = planRatio <= 1 ? Number((planRatio * 100).toPrecision(15)) : planRatio;
+                if (intervalEl) intervalEl.value = plan.legacy_interval ?? plan.original_clip_interval ?? 3;
+                if (durEl) durEl.value = plan.legacy_clip_duration ?? plan.original_clip_duration ?? 3;
+                if (volumeEl) volumeEl.value = Number(((plan.volume ?? 0.2) * 100).toPrecision(15));
+                if (volumeValueEl && volumeEl) volumeValueEl.textContent = volumeEl.value + '%';
+                if (insertEl) insertEl.checked = plan.enabled === true;
                 updateCommentaryOriginalAudioUI();
 
                 // 花字配置恢复
@@ -12466,7 +12501,8 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 // /process persists the render and input snapshot, but does not generate a browser key.
                 if (videoPath && savedSync?.strict_timeline === true && savedSync.sync_id &&
                     savedSync.sync_id === wb.puppet_sync?.sync_id && (!syncId || savedSync.sync_id === syncId) &&
-                    savedSync.script === script && JSON.stringify(savedSync.voice_snapshot) === JSON.stringify(voiceSnapshot)) {
+                    savedSync.script === script && JSON.stringify(savedSync.voice_snapshot) === JSON.stringify(voiceSnapshot) &&
+                    serializeCommentarySyncInput(savedSync.sync_options) === serializeCommentarySyncInput(commentarySyncOptions())) {
                     window.psSyncData = wb.puppet_sync;
                     window.psSyncInputKey = commentarySyncInputKey();
                 }
@@ -12486,7 +12522,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                         syncEl.innerHTML = html;
                     }
                 } else {
-                    invalidateCommentarySync(wb.puppet_sync?.timeline?.length ? '旧同步结果与当前文稿或视频不匹配，请重新同步。' : '');
+                    invalidateCommentarySync(wb.puppet_sync?.timeline?.length ? '旧同步结果与当前工作台输入不匹配，请重新同步。' : '');
                 }
 
                 // 最终成片

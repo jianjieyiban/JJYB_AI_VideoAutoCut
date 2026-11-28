@@ -22,6 +22,27 @@ from backend.engine.tts_engine import TTSEngine
 from backend.engine.tts_provider import TTSRequest
 
 
+class LocalVoiceCloneStatusTests(unittest.TestCase):
+    def test_partial_source_directory_is_not_ready(self):
+        from backend.services.local_voice_clone_service import LocalVoiceCloneService
+
+        service = LocalVoiceCloneService()
+        with tempfile.TemporaryDirectory() as root, ExitStack() as stack:
+            service.model_dir = Path(root)
+            (service.model_dir / 'indextts').mkdir()
+            stack.enter_context(patch.object(service, '_python_command', return_value=(['python'], 'test')))
+            stack.enter_context(patch.object(service, '_runtime_available', return_value=True))
+            stack.enter_context(patch.object(service, '_ffmpeg_available', return_value=True))
+            stack.enter_context(patch.object(service, '_model_checks', return_value={
+                'directory': True, 'required_files': True, 'auxiliary_cache': True,
+            }))
+            stack.enter_context(patch('backend.services.local_voice_clone_service.hardware_capability_service'))
+            status = service.status()
+            self.assertFalse(status['ready'])
+            self.assertFalse(status['checks']['index_tts_source'])
+            self.assertIn('infer_v2.py', status['reason'])
+
+
 class LanguageSettingsTests(unittest.TestCase):
     def test_asr_uses_global_language_when_not_explicitly_provided(self):
         state = type('State', (), {'user_settings': {'language': {'asr': 'en-US'}}})()
@@ -222,6 +243,59 @@ class VoiceoverRegressionTests(unittest.TestCase):
                                           rate='+10%', volume='+20%', pitch=2,
                                           model_name='local-model', advanced_config=config))
         self.assertEqual(calls, [('sample', output, 'local-model', config)])
+
+
+class VoiceConfigPlaceholderTests(unittest.TestCase):
+    def setUp(self):
+        template = Path(__file__).resolve().parents[1] / 'frontend/templates/voice_config.html'
+        self.source = template.read_text(encoding='utf-8')
+
+    def test_legacy_training_parameters_are_read_only_without_fake_actions(self):
+        self.assertIn('不支持训练、保存、测试或重置', self.source)
+        self.assertRegex(self.source, r'<fieldset\b[^>]*\bdisabled\b')
+        for text in ('配置已保存', '保存配置', '测试配置', '恢复默认', '正在测试配置'):
+            with self.subTest(text=text):
+                self.assertNotIn(text, self.source)
+
+    def test_links_lead_to_home_service_settings_and_tts_preview(self):
+        for route in ('/', '/settings', '/voiceover'):
+            with self.subTest(route=route):
+                self.assertIn(f'href="{route}"', self.source)
+        self.assertIn('不是语音训练', self.source)
+
+
+class ProjectStatusLocalizationTests(unittest.TestCase):
+    def test_project_list_displays_draft_in_chinese(self):
+        import subprocess
+
+        template = (Path(__file__).resolve().parents[1] / 'frontend/templates/projects.html').read_text(encoding='utf-8')
+        start = template.index('switch(project.status)')
+        switch = template[start:template.index('\n            var typeText', start)]
+        script = "const project = {status: 'draft'}; let statusClass, statusText;\n" + switch
+        script += "\nrequire('node:assert/strict').equal(statusText, '草稿');"
+        result = subprocess.run(['node'], input=script, capture_output=True, text=True, encoding='utf-8', timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_activity_status_descriptions_are_chinese_without_changing_action(self):
+        from backend.api.project_api import register_project_routes
+
+        app = Flask(__name__)
+        database = Mock()
+        register_project_routes(app, database)
+        client = app.test_client()
+        for status, text in [('draft', '草稿'), ('pending', '等待中'),
+                             ('processing', '处理中'), ('running', '处理中'),
+                             ('completed', '已完成'), ('failed', '失败'),
+                             ('created', '已创建'), ('unexpected', '未知')]:
+            with self.subTest(status=status):
+                database.get_all_projects.return_value = [{
+                    'id': 'project', 'name': '项目', 'status': status, 'created_at': 1,
+                }]
+                response = client.get('/api/activity/timeline')
+                self.assertEqual(response.status_code, 200)
+                activity = response.json['data']['activities'][0]
+                self.assertEqual(activity['action'], status)
+                self.assertEqual(activity['description'], '项目' + text)
 
 
 if __name__ == '__main__':

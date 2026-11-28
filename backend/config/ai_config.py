@@ -5,6 +5,7 @@ AI模型配置管理
 
 import json
 import os
+import sys
 import logging
 import tempfile
 from typing import Dict, List, Optional, Any
@@ -31,6 +32,11 @@ class AIConfigurationError(AIServiceError):
 class AIRequestError(AIServiceError):
     code = "AI_REQUEST_FAILED"
     user_message = "AI 服务请求失败，请稍后重试。"
+
+
+class LocalVisionReadTimeout(AIRequestError):
+    code = 'LOCAL_VISION_READ_TIMEOUT'
+    user_message = '本机视觉模型响应超时。请检查本机模型负载后重试；未切换至云端。'
 
 
 class AIResponseError(AIServiceError):
@@ -1096,10 +1102,17 @@ class AIConfigManager:
 _config_manager = None
 
 
+def _default_config_dir() -> str:
+    """冻结包的 __file__ 在安装目录（_internal）内，配置改放用户可写目录（与 paths.py 一致）。"""
+    if getattr(sys, 'frozen', False):
+        from backend.config.paths import PROJECT_ROOT
+        return os.path.join(str(PROJECT_ROOT), 'config')
+    return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'config')
+
+
 def get_config_manager() -> AIConfigManager:
     """获取配置管理器单例"""
     global _config_manager
     if _config_manager is None:
-        config_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'config')
-        _config_manager = AIConfigManager(config_dir)
+        _config_manager = AIConfigManager(_default_config_dir())
     return _config_manager

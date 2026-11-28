@@ -1,5 +1,11 @@
+import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+import numpy as np
+
+from backend.engine import smart_shot_segmenter as shot_engine
 
 from backend.config.paths import PROJECT_ROOT
 
@@ -302,6 +308,93 @@ class RemixCoveragePlannerTests(unittest.TestCase):
         unique = self.service._dedupe_video_paths(paths)
 
         self.assertEqual(unique, [paths[0], paths[3]])
+
+
+class SmartShotBoundaryTests(unittest.TestCase):
+    def assert_shot_boundaries(self, shots, frames, times):
+        self.assertEqual([(shot['start_time'], shot['end_time']) for shot in shots], times)
+        self.assertEqual([(shot['start_frame'], shot['end_frame']) for shot in shots], frames)
+        for shot, (start, end) in zip(shots, times):
+            self.assertAlmostEqual(shot['duration'], end - start)
+        for previous, current in zip(shots, shots[1:]):
+            self.assertEqual(previous['end_frame'] + 1, current['start_frame'])
+            self.assertEqual(previous['end_time'], current['start_time'])
+
+    def test_opencv_cut_and_tail_at_stride_eight(self):
+        cap = self.make_capture(readable_frames=1500)
+        shots = shot_engine.SmartShotSegmenter(use_transnetv2=False)._detect_with_opencv(cap, 25, 1500, None)
+        self.assert_shot_boundaries(shots, [(0, 727), (728, 1499)], [(0, 29.12), (29.12, 60)])
+
+    def test_opencv_early_failure_ends_at_last_read_frame(self):
+        for seekable, last_read in ((True, 1496), (False, 1497)):
+            with self.subTest(seekable=seekable):
+                cap = self.make_capture(readable_frames=1498, seekable=seekable)
+                # With 1510 advertised frames, the sample at 1504 fails before the normal tail.
+                shots = shot_engine.SmartShotSegmenter(use_transnetv2=False)._detect_with_opencv(cap, 25, 1510, None)
+                self.assert_shot_boundaries(
+                    shots, [(0, 727), (728, last_read)], [(0, 29.12), (29.12, (last_read + 1) / 25)],
+                )
+
+    def test_opencv_empty_decode_returns_no_shots(self):
+        cap = self.make_capture(readable_frames=0)
+        shots = shot_engine.SmartShotSegmenter(use_transnetv2=False)._detect_with_opencv(cap, 25, 1500, None)
+        self.assertEqual(shots, [])
+
+    @staticmethod
+    def make_capture(readable_frames, seekable=True):
+        class Capture:
+            position = 0
+            dark = np.zeros((8, 8, 3), dtype=np.uint8)
+            bright = np.full_like(dark, 255)
+
+            def set(self, prop, value):
+                if seekable:
+                    self.position = value
+                return seekable
+
+            def read(self):
+                if self.position >= readable_frames:
+                    return False, None
+                frame = self.dark if self.position < 728 else self.bright
+                self.position += 1
+                return True, frame
+
+        return Capture()
+
+    def detect_transnet(self, n_samples, total_frames, cut_sample=None):
+        segmenter = shot_engine.SmartShotSegmenter(sample_stride=8)
+        segmenter._tnet = Mock()
+        samples = np.zeros((n_samples, shot_engine.TN_HEIGHT, shot_engine.TN_WIDTH, 3), dtype=np.uint8)
+        next_center = shot_engine.TN_WINDOW // 2
+
+        def infer_batch(batch, batch_size, half):
+            nonlocal next_center
+            end_center = next_center + len(batch)
+            probs = [float(center == cut_sample) for center in range(next_center, end_center)]
+            next_center = end_center
+            return probs, batch_size
+
+        # 用 NumPy 代替张量转换，不导入 PyTorch、不加载模型或素材。
+        torch_stub = SimpleNamespace(from_numpy=lambda arr: SimpleNamespace(
+            permute=lambda *axes: SimpleNamespace(contiguous=lambda: arr.transpose(axes)),
+        ))
+        with patch.dict(sys.modules, {'torch': torch_stub}), \
+                patch.object(segmenter, '_extract_frames_fast', return_value=(samples, total_frames, 25, 8)), \
+                patch.object(segmenter, '_infer_batch', side_effect=infer_batch):
+            return segmenter._detect_with_transnetv2('unused.mp4', 25, total_frames, None)
+
+    def test_transnet_cut_maps_to_actual_frame_before_subtracting_one(self):
+        shots = self.detect_transnet(n_samples=188, total_frames=1500, cut_sample=91)
+        self.assert_shot_boundaries(shots, [(0, 727), (728, 1499)], [(0, 29.12), (29.12, 60)])
+
+    def test_transnet_tail_without_cuts(self):
+        for n_samples, total_frames, last_frame in ((188, 1500, 1499), (2, 10, 9), (185, 1500, 1472)):
+            with self.subTest(samples=n_samples, total_frames=total_frames):
+                shots = self.detect_transnet(n_samples, total_frames)
+                self.assert_shot_boundaries(shots, [(0, last_frame)], [(0, (last_frame + 1) / 25)])
+
+    def test_transnet_empty_decode_returns_no_shots(self):
+        self.assertEqual(self.detect_transnet(n_samples=0, total_frames=1500), [])
 
 
 if __name__ == '__main__':

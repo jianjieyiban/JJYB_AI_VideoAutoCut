@@ -35,7 +35,7 @@ class VisionAnalyzer:
     def local_action_model():
         """Use only an explicitly configured OpenAI-compatible loopback VLM."""
         import requests
-        from backend.config.ai_config import AIConfigurationError, AIRequestError, AIResponseError
+        from backend.config.ai_config import AIConfigurationError, AIRequestError, AIResponseError, LocalVisionReadTimeout
 
         url = os.getenv('JJYB_LOCAL_VISION_URL', '').strip()
         model = os.getenv('JJYB_LOCAL_VISION_MODEL', '').strip()
@@ -85,12 +85,20 @@ class VisionAnalyzer:
                 with requests.Session() as session:
                     session.trust_env = False
                     response = session.post(url, json={'model': model, 'stream': False,
+                                                      'temperature': 0, 'max_tokens': 128,
                                                       'response_format': response_format,
                                                       'messages': [{'role': 'user', 'content': parts}]},
                                             allow_redirects=False, timeout=(5, 180))
                     if not 200 <= response.status_code < 300:
+                        logger.warning('local_vision_request_failed reason=http status=%d frames=%d',
+                                       response.status_code, len(frames))
                         raise AIRequestError('本机视觉模型请求失败。')
-                    content = response.json()['choices'][0]['message']['content']
+                    choice = response.json()['choices'][0]
+                    if not isinstance(choice, dict):
+                        raise ValueError
+                    if choice.get('finish_reason') in ('length', 'content_filter'):
+                        raise AIResponseError('本机视觉模型未完整返回动作证据。')
+                    content = choice['message']['content']
                     if not isinstance(content, str):
                         raise ValueError
                     content = content.strip()
@@ -107,7 +115,11 @@ class VisionAnalyzer:
                     if action.rstrip('。.!！') in {'可见动作', '无', '无明确变化', '没有明显变化', '无法确认'}:
                         return None
                     return action
+            except requests.ReadTimeout:
+                logger.warning('local_vision_request_failed reason=read_timeout frames=%d', len(frames))
+                raise LocalVisionReadTimeout() from None
             except requests.RequestException:
+                logger.warning('local_vision_request_failed reason=transport frames=%d', len(frames))
                 raise AIRequestError('无法连接本机视觉模型。') from None
             except (ValueError, KeyError, IndexError, TypeError):
                 raise AIResponseError('本机视觉模型响应格式无效。') from None

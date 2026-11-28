@@ -20,6 +20,7 @@ from backend.config.ai_config import (
     AIConfigurationError,
     AIRequestError,
     AIResponseError,
+    LocalVisionReadTimeout,
 )
 
 logger = logging.getLogger('JJYB_AI智剪')
@@ -375,9 +376,13 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
             if config.get('local_only') is True:
                 if isinstance(e, AIConfigurationError):
                     safe_message = '本机模型未配置或不可加载：请检查 ASR、说话人、视觉和文案模型的本机配置。'
+                elif isinstance(e, LocalVisionReadTimeout):
+                    safe_message = e.user_message
                 else:
                     safe_message = '本机剧情证据提取失败：请检查本机模型服务和原片音视频。未切换至云端。'
-            return _safe_ai_error_response(e, '视频分析失败', safe_message=safe_message)
+            return _safe_ai_error_response(e, '视频分析失败',
+                                           scope='local_vision' if isinstance(e, LocalVisionReadTimeout) else None,
+                                           safe_message=safe_message)
         except Exception as e:
             logger.error(f'❌ 视频分析失败: {e}')
             mark_task_failed(e)
@@ -409,8 +414,7 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
                             stored = None
             stored_local = isinstance(stored, dict) and stored.get('local_only') is True
             if (os.getenv('JJYB_COMMENTARY_LOCAL_ONLY') == '1' or config.get('local_only') is True
-                    or stored_local or vision_results.get('local_only') is True
-                    or 'dialogue_segments' in vision_results):
+                    or stored_local or vision_results.get('local_only') is True):
                 if not stored_local or stored.get('analysis_source') != 'local_vision':
                     raise CommentaryInputError('缺少已完成的本机分析证据，请在仅本机模式下重新分析视频。')
                 vision_results = stored
@@ -424,7 +428,11 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
         except CommentaryInputError as exc:
             return jsonify({'code': 1, 'msg': str(exc), 'data': None, 'failure_scope': 'commentary_input'}), 422
         except (AIConfigurationError, AIRequestError, AIResponseError) as exc:
+            from backend.engine.script_generator import LocalStoryReadTimeout
+
             safe_message = str(exc) if isinstance(exc, CommentaryScriptError) else None
+            if config.get('local_only') is True and isinstance(exc, LocalStoryReadTimeout):
+                safe_message = '本机文案模型响应超时，未交稿，也未切换云端。请检查本机模型服务负载。'
             return _safe_ai_error_response(exc, '文案生成失败', scope='commentary_script', safe_message=safe_message)
         except Exception:
             logger.exception('文案生成失败')

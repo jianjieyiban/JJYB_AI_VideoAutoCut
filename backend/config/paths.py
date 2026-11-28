@@ -11,7 +11,8 @@ if getattr(sys, "frozen", False):
     # 资源（backend/assets）随包打包在 _MEIPASS/backend 下保持原布局，
     # 输出/临时目录重定向到用户可写目录，避免写入程序安装目录。
     BASE_DIR = Path(getattr(sys, "_MEIPASS", "")) / "backend"
-    PROJECT_ROOT = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "JJYB_AI智剪"
+    # ASCII-only data dir: review hosts surface these paths in the UI
+    PROJECT_ROOT = Path(os.environ.get("LOCALAPPDATA") or str(Path.home())) / "JJYB_AI_SmartCut"
     OUTPUT_DIR = PROJECT_ROOT / "output"
 else:
     # 项目根目录
@@ -87,11 +88,12 @@ FONTS_DIR = ASSETS_DIR / 'fonts'
 IMAGES_DIR = ASSETS_DIR / 'images'
 AUDIO_DIR = ASSETS_DIR / 'audio'
 
-# 确保目录存在（parents=True：云端全新环境中 PROJECT_ROOT 本身不存在）
-ASSETS_DIR.mkdir(parents=True, exist_ok=True)
-FONTS_DIR.mkdir(parents=True, exist_ok=True)
-IMAGES_DIR.mkdir(parents=True, exist_ok=True)
-AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+# 冻结资源只读；仅源码运行时创建资源目录。
+if not getattr(sys, "frozen", False):
+    ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+    FONTS_DIR.mkdir(parents=True, exist_ok=True)
+    IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
 
 # ==================== 字体配置 ====================
 
@@ -240,7 +242,8 @@ OUTPUTS_DIR.mkdir(parents=True, exist_ok=True)
 # ==================== 模型目录配置（可选） ====================
 
 MODELS_DIR = BASE_DIR / 'models'
-MODELS_DIR.mkdir(parents=True, exist_ok=True)
+if not getattr(sys, "frozen", False):
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 # TransNetV2 场景检测模型
 TRANSNETV2_MODEL_DIR = MODELS_DIR / 'transnetv2'
@@ -248,7 +251,8 @@ TRANSNETV2_MODEL_DIR = MODELS_DIR / 'transnetv2'
 # ==================== 工具目录配置（可选） ====================
 
 TOOLS_DIR = BASE_DIR / 'tools'
-TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+if not getattr(sys, "frozen", False):
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
 
 # ImageMagick工具路径
 IMAGEMAGICK_DIR = TOOLS_DIR / 'imagemagick'

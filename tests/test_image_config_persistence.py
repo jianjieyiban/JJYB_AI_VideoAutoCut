@@ -1,8 +1,12 @@
 import json
+import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from backend.config import ai_config, paths
 from backend.config.ai_config import AIConfigManager
 
 
@@ -30,6 +34,19 @@ class ImageConfigPersistenceTests(unittest.TestCase):
 
             saved = json.loads((config_dir / 'ai_config.json').read_text(encoding='utf-8'))
             self.assertEqual('image-model-test', saved['image']['custom_openai_model'])
+
+
+class FrozenConfigDirTests(unittest.TestCase):
+    def test_frozen_build_keeps_config_out_of_install_dir(self):
+        """A frozen Executa must not write ai_config.json into its own _internal dir."""
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.object(sys, 'frozen', True, create=True), \
+                    mock.patch.object(paths, 'PROJECT_ROOT', Path(temp_dir)):
+                self.assertEqual(os.path.join(temp_dir, 'config'), ai_config._default_config_dir())
+
+    def test_source_run_keeps_project_config_dir(self):
+        expected = Path(ai_config.__file__).resolve().parents[2] / 'config'
+        self.assertEqual(expected, Path(ai_config._default_config_dir()).resolve())
 
 
 if __name__ == '__main__':

@@ -3,13 +3,414 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 import backend.engine.puppet_sync_engine as puppet_sync_module
 from backend.engine.auto_clip_controller import AutoClipController
 from backend.engine.puppet_sync_engine import PuppetSyncEngine
+from backend.engine.script_generator import (
+    LocalStoryEvidenceIncompleteError,
+    LocalStoryFormatError,
+    ScriptGenerator,
+)
+
+
+@pytest.mark.parametrize('raw', [' ```json\n{"a":1}\n```\n', '```JSON\r\n{"a":1}\r\n```', '```\n{"a":1}\n```'])
+def test_local_story_json_accepts_one_complete_fence(raw):
+    assert ScriptGenerator.parse_local_story_json(raw) == {'a': 1}
+
+
+@pytest.mark.parametrize('raw', [
+    '说明\n```json\n{}\n```', '```json\n{}\n```\n说明', '```json\n{}', '```python\n{}\n```',
+    '```json\n{}\n```\n```json\n{}\n```', '{} {}', '```json\n[]\n```',
+    '```json\n{"nested":{"a":1,"a":2}}\n```', '```json\n{"a":NaN}\n```',
+    '```json\n{"a":1e999}\n```', None,
+])
+def test_local_story_json_rejects_invalid_wrapping_or_payload(raw):
+    with pytest.raises(LocalStoryFormatError):
+        ScriptGenerator.parse_local_story_json(raw)
+
+
+def _story_scene(scene_id, start, entries):
+    return {'scene_id': scene_id, 'start_time': start, 'end_time': start + 10,
+            'visual_evidence': entries, 'dialogue_evidence': []}
+
+
+def _story_entry(key, start):
+    return {'id': key, 'start': start, 'end': start + 1, 'source': 'visual', 'text': key}
+
+
+def _window_result(events=(), non_plot=()):
+    return json.dumps({'events': [{'text': text, 'evidence_ids': ids} for text, ids in events],
+                       'non_plot_ids': list(non_plot)})
+
+
+@pytest.mark.parametrize('non_plot', [[], ['visual-1']])
+def test_local_story_window_retries_atomically_with_exact_missing_and_conflicting_ids(non_plot):
+    scenes = [_story_scene(1, 0, [_story_entry('visual-1', 0), _story_entry('visual-2', 5)])]
+    prompts = []
+
+    def write(prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return _window_result([('作废事件', ['visual-1'])], non_plot)
+        return _window_result([('已验证开端', ['visual-1']), ('已验证结局', ['visual-2'])])
+
+    events = ScriptGenerator.local_story_events(write, scenes, 12000)
+    assert events == [{'id': 1, 'text': '已验证开端', 'evidence_ids': ['visual-1']},
+                      {'id': 2, 'text': '已验证结局', 'evidence_ids': ['visual-2']}]
+    assert len(prompts) == 2
+    assert '"missing_ids":["visual-2"]' in prompts[1]
+    conflicts = json.dumps(non_plot, separators=(',', ':'))
+    assert f'"conflicting_ids":{conflicts}' in prompts[1]
+    assert '若没有应排除的证据，non_plot_ids 必须为 []' in prompts[0]
+    assert '已用于事件的 ID 不得再放入 non_plot_ids' in prompts[1]
+    assert prompts[0].split('\n## 窗口证据\n')[1] == prompts[1].split('\n## 窗口证据\n')[1]
+
+
+def test_local_story_window_shrinks_in_time_order_without_losing_evidence():
+    entries = [_story_entry(f'visual-{i}', i) for i in range(1, 5)]
+    scenes = [_story_scene(20, 3, entries[:1:-1]), _story_scene(10, 0, entries[1::-1])]
+    scenes[1]['end_time'] = 3
+    received = []
+
+    def write(prompt):
+        window = json.loads(prompt.split('\n## 窗口证据\n')[1])
+        rows = [entry for scene in window for entry in scene['evidence']]
+        assert all(scene['start_time'] == (0 if scene['scene_id'] == 10 else 3) for scene in window)
+        assert rows == [entries[int(row['id'].split('-')[1]) - 1] for row in rows]
+        received.append([row['id'] for row in rows])
+        assert len(received) <= 2 * (2 * len(entries) - 1)
+        if len(rows) > 1:
+            return _window_result([('作废的部分事件', [rows[0]['id']])])
+        return _window_result([(rows[0]['text'], [rows[0]['id']])])
+
+    events = ScriptGenerator.local_story_events(write, scenes, 12000)
+    assert [row['text'] for row in events] == [row['id'] for row in entries]
+    assert [ids[0] for ids in received if len(ids) == 1] == [row['id'] for row in entries]
+
+
+@pytest.mark.parametrize('count', [1, 2])
+def test_local_story_correction_read_timeout_splits_or_fails_closed(monkeypatch, count):
+    import requests
+    from backend.config.ai_config import AIRequestError
+    from backend.services.commentary_service_enhanced import CommentaryServiceEnhanced
+
+    entries = [_story_entry(f'visual-{i}', i) for i in range(1, count + 1)]
+    scenes = [_story_scene(1, 0, entries)]
+    received = []
+    monkeypatch.setenv('JJYB_LOCAL_STORY_URL', 'http://127.0.0.1:18888/v1/chat/completions')
+    monkeypatch.setenv('JJYB_LOCAL_STORY_MODEL', 'local-test')
+
+    def post(session, url, **kwargs):
+        assert session.trust_env is False and kwargs['allow_redirects'] is False
+        prompt = kwargs['json']['messages'][0]['content']
+        rows = json.loads(prompt.split('\n## 窗口证据\n')[1])[0]['evidence']
+        received.append(rows)
+        if len(received) == 1:
+            content = _window_result([('作废事件', ['visual-1'])] if count > 1 else [])
+        elif len(received) == 2:
+            assert '重做整个窗口' in prompt
+            raise requests.ReadTimeout('内部请求细节')
+        else:
+            content = _window_result([(rows[0]['id'], [rows[0]['id']])])
+        return Mock(status_code=200, json=Mock(return_value={'choices': [{'message': {'content': content}}]}))
+
+    monkeypatch.setattr(requests.Session, 'post', post)
+    writer = CommentaryServiceEnhanced._local_story_writer({})
+    if count == 1:
+        with pytest.raises(AIRequestError, match='本机文案模型响应超时'):
+            ScriptGenerator.local_story_events(writer, scenes, 12000)
+        assert received == [entries, entries]
+    else:
+        events = ScriptGenerator.local_story_events(writer, scenes, 12000)
+        assert received == [entries, entries, entries[:1], entries[1:]]
+        assert [row['text'] for row in events] == ['visual-1', 'visual-2']
+
+
+def test_local_story_window_budget_skips_oversized_retry_but_keeps_all_evidence():
+    scenes = [_story_scene(1, 0, [_story_entry('visual-1', 0), _story_entry('visual-2', 5)])]
+    full_result = _window_result([('开端', ['visual-1']), ('结局', ['visual-2'])])
+    probe = Mock(return_value=full_result)
+    ScriptGenerator.local_story_events(probe, scenes, 12000)
+    budget = len(probe.call_args.args[0].encode('utf-8'))
+    visited = []
+
+    def write(prompt):
+        assert len(prompt.encode('utf-8')) <= budget
+        ids = [row['id'] for scene in json.loads(prompt.split('\n## 窗口证据\n')[1])
+               for row in scene['evidence']]
+        visited.append(ids)
+        return _window_result() if len(ids) > 1 else _window_result([(ids[0], ids)])
+
+    events = ScriptGenerator.local_story_events(write, scenes, budget)
+    assert visited == [['visual-1', 'visual-2'], ['visual-1'], ['visual-2']]
+    assert [row['evidence_ids'] for row in events] == [['visual-1'], ['visual-2']]
+
+
+@pytest.mark.parametrize('response, error_type, calls', [
+    (_window_result(), LocalStoryEvidenceIncompleteError, 2),
+    (_window_result([('无效引用', ['wrong-id'])]), LocalStoryFormatError, 1),
+    (_window_result([('重复引用', ['visual-1', 'visual-1'])]), LocalStoryFormatError, 1),
+])
+def test_local_story_failed_window_never_reaches_outline(response, error_type, calls):
+    scenes = [_story_scene(1, 0, [_story_entry('visual-1', 0)])]
+    outline_writer = Mock()
+    writer = Mock(return_value=response)
+    with pytest.raises(error_type) as error:
+        events = ScriptGenerator.local_story_events(writer, scenes, 12000)
+        ScriptGenerator.local_story_outline(outline_writer, events)
+    if isinstance(error.value, LocalStoryEvidenceIncompleteError):
+        assert error.value.missing_ids == ('visual-1',)
+        assert error.value.conflicting_ids == ()
+    assert writer.call_count == calls
+    outline_writer.assert_not_called()
+
+
+@pytest.mark.parametrize('valid_audio', [True, False])
+def test_reusable_narration_uses_actual_audio_duration(tmp_path, valid_audio):
+    import wave
+    from backend.services.commentary_service_enhanced import CommentaryServiceEnhanced
+
+    if not shutil.which('ffprobe'):
+        pytest.skip('需要 ffprobe 在 PATH 中')
+    audio = tmp_path / '解说.wav'
+    if valid_audio:
+        with wave.open(str(audio), 'wb') as wav:
+            wav.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))
+            wav.writeframes(b'\0' * 64000)
+    else:
+        audio.write_bytes(b'not audio')
+    service = CommentaryServiceEnhanced.__new__(CommentaryServiceEnhanced)
+    records = service._validated_voice_segment_records([
+        {'voice_path': str(audio), 'duration': 2.0, 'text': '完整解说'},
+    ])
+    assert [record['duration'] for record in records] == ([4.0] if valid_audio else [])
+
+
+def test_structured_voice_preserves_short_sentence_and_scene(tmp_path, monkeypatch):
+    from backend.services import commentary_service as module
+
+    service = module.CommentaryService.__new__(module.CommentaryService)
+    monkeypatch.setattr(module, 'PROJECT_ROOT', tmp_path)
+    service._probe_audio_duration = lambda path: 1.0
+
+    def synthesize(**kwargs):
+        Path(kwargs['output_path']).write_bytes(b'x' * 2048)
+        return True
+
+    service.tts_engine = Mock(default_engine='edge-tts', synthesize=synthesize)
+    binding = {'scene_id': 0, 'start_time': 0.0, 'end_time': 3.0,
+               'source_video': 'input.mp4', 'revision': 'r1'}
+    result = service.generate_voices_from_script('', {'voice_id': 'test', 'engine': 'edge-tts'},
+        segments=[{'id': 'one', 'text': '看。', **binding},
+                  {'id': 'two', 'text': '杯子被移到桌子另一侧。', **binding}], with_details=True)
+    assert [item['text'] for item in result['segments']] == ['看。', '杯子被移到桌子另一侧。']
+    assert {key: result['segments'][0][key] for key in binding} == binding
+
+
+def test_strict_service_exports_only_server_render(tmp_path, monkeypatch):
+    from backend.services import commentary_service as module
+    from backend.utils import jianying_detector
+
+    monkeypatch.setattr(module, 'PROJECT_ROOT', tmp_path)
+    source = tmp_path / 'source.mp4'
+    source.write_bytes(b'media')
+    stat = source.stat()
+    saved = {'sync_id': 'fresh', 'strict_timeline': True, 'source_video': str(source),
+             'source_size': stat.st_size, 'source_mtime_ns': stat.st_mtime_ns,
+             'timeline': [{'subtitle_text': '服务端逐句字幕'}], 'voice_snapshot': [], 'script': ''}
+    project = {'config': {'video_path': source.name, 'workbench': {'puppet_sync': {'sync_id': 'fresh'}}},
+               'result': {'strict_commentary_render': saved}}
+    service = module.CommentaryService.__new__(module.CommentaryService)
+    saved['sync_options'] = {'shots': [], 'target_duration_seconds': None,
+                             'original_audio_plan': {'enabled': False, 'mode': 'ratio', 'target_ratio': 0.2,
+                                                     'legacy_interval': 3, 'legacy_clip_duration': 3, 'volume': 0.2}}
+    service.db_manager = Mock()
+    service.db_manager.get_project.return_value = project
+    export = Mock(return_value={'native_jianying_project': False})
+    monkeypatch.setattr(jianying_detector, 'export_draft_package', export)
+    service.export_jianying_draft('p', [{'subtitle_text': '过时字幕'}], video_path='different.mp4',
+                                  draft_dir=str(tmp_path), strict_timeline=True, sync_id='fresh')
+    assert export.call_args.kwargs['render_id'] == 'fresh'
+    assert export.call_args.kwargs['timeline'] == saved['timeline']
+    assert export.call_args.kwargs['video_path'] == str(source)
+    for stale in ('', 'previous'):
+        with pytest.raises(ValueError, match='当前逐句同步结果'):
+            service.export_jianying_draft('p', [], strict_timeline=True, sync_id=stale)
+    project['config']['script'] = '新改的字幕'
+    with pytest.raises(ValueError, match='已有修改'):
+        service.export_jianying_draft('p', [], strict_timeline=True, sync_id='fresh')
+    project['config']['script'] = ''
+    for change in ({'target_duration_seconds': 24}, *(
+        {'original_audio_plan': {key: value}} for key, value in (
+            ('enabled', True), ('mode', 'interval'), ('target_ratio', 0.4), ('legacy_interval', 5),
+            ('legacy_clip_duration', 4), ('volume', 0),
+        )
+    )):
+        project['config'].update(change)
+        with pytest.raises(ValueError, match='设置已有修改'):
+            service.export_jianying_draft('p', [], strict_timeline=True, sync_id='fresh')
+        project['config'].pop(next(iter(change)))
+    project['config']['workbench']['shot_segmentation'] = {'shots': [{'id': 1}]}
+    project['config']['workbench']['puppet_sync_input_key'] = 'forged-client-key'
+    with pytest.raises(ValueError, match='设置已有修改'):
+        service.export_jianying_draft('p', [], strict_timeline=True, sync_id='fresh')
+    project['config']['workbench'].pop('shot_segmentation')
+    snapshot = saved.pop('sync_options')
+    with pytest.raises(ValueError, match='缺少原始设置快照'):
+        service.export_jianying_draft('p', [], strict_timeline=True, sync_id='fresh')
+    saved['sync_options'] = snapshot
+    source.write_bytes(b'replaced media')
+    with pytest.raises(ValueError, match='原视频已更换'):
+        service.export_jianying_draft('p', [], strict_timeline=True, sync_id='fresh')
+    export.assert_called_once()
+
+
+@pytest.mark.parametrize('changed_while_rendering', [False, True])
+def test_strict_puppet_sync_persists_actual_options(tmp_path, monkeypatch, changed_while_rendering):
+    from backend.engine import puppet_sync_engine, storyboard_planner, video_processor
+    from backend.services import commentary_service as module
+    from backend.utils import intro_outro_detector
+
+    monkeypatch.setattr(module, 'PROJECT_ROOT', tmp_path)
+    monkeypatch.setattr(intro_outro_detector, 'compute_effective_ranges', lambda _: {})
+    monkeypatch.setattr(storyboard_planner.StoryboardPlanner, 'plan', lambda *args, **kwargs: [{}])
+    monkeypatch.setattr(video_processor, 'VideoProcessor', lambda: Mock(ffprobe_path='ffprobe'))
+    monkeypatch.setattr('subprocess.run', Mock(return_value=Mock(stdout='{"format":{"duration":2}}', returncode=0)))
+    for filename in ('source.mp4', 'voice.wav'):
+        (tmp_path / filename).write_bytes(b'fixture')
+    shot = {'id': 1, 'start': 0, 'end': 4}
+    voice = {'id': 'one', 'text': '第一句', 'audio_path': 'voice.wav', 'source_video': 'source.mp4'}
+    project = {'config': {'video_path': 'source.mp4', 'script': voice['text']}, 'result': {}}
+    engine = Mock(last_original_audio_summary={})
+    engine.match_shots_to_voices.return_value = [{'final_duration': 2}]
+    monkeypatch.setattr(puppet_sync_engine, 'PuppetSyncEngine', lambda: engine)
+
+    def render(**kwargs):
+        if changed_while_rendering:
+            project['config']['target_duration_seconds'] = 18
+        kwargs['timeline'][0]['strict_render'] = {'render_id': 'strict', 'subtitle_path': 'out.srt',
+                                                 'subtitle_text': voice['text'], 'end_frame': 60, 'fps': 30}
+        return str(tmp_path / 'out.mp4')
+
+    engine.render_timeline.side_effect = render
+    service = module.CommentaryService.__new__(module.CommentaryService)
+    service.db_manager = Mock()
+    service.db_manager.get_project.side_effect = lambda _: json.loads(json.dumps(project))
+    request = dict(video_path='source.mp4', shots={'shots': [shot]}, voices=[voice], project_id='p',
+                   strict_timeline=True, insert_original_audio=True, original_audio_mode='RATIO',
+                   original_audio_ratio=0.5, original_audio_volume=0, target_duration_seconds='2')
+    if changed_while_rendering:
+        with pytest.raises(ValueError, match='同步设置已有修改'):
+            service.puppet_sync_commentary(**request)
+        service.db_manager.update_project.assert_not_called()
+        assert project['config']['target_duration_seconds'] == 18
+        return
+
+    assert service.puppet_sync_commentary(**request)['sync_id'] == 'strict'
+    persisted = service.db_manager.update_project.call_args.args[1]
+    saved = persisted['result']['strict_commentary_render']['sync_options']
+    assert saved == {'shots': [shot], 'target_duration_seconds': 2,
+                     'original_audio_plan': {'enabled': True, 'mode': 'ratio', 'target_ratio': 0.5,
+                                             'legacy_interval': 3, 'legacy_clip_duration': 3, 'volume': 0}}
+    assert saved == service._commentary_config_sync_options(persisted['config'])
+    engine_args = engine.match_shots_to_voices.call_args.kwargs
+    assert (engine_args['original_audio_mode'], engine_args['original_audio_volume'],
+            engine_args['target_duration_seconds']) == ('ratio', 0, 2)
+
+
+@pytest.mark.parametrize('change', [None, 'script', 'voices', 'source', 'write'])
+def test_strict_full_process_persists_only_current_render(tmp_path, monkeypatch, change):
+    from backend.services import checkpoint_service, commentary_service, commentary_service_enhanced
+    from backend.utils import jianying_detector
+
+    for module in (commentary_service, commentary_service_enhanced):
+        monkeypatch.setattr(module, 'PROJECT_ROOT', tmp_path)
+    checkpoints = Mock()
+    monkeypatch.setattr(checkpoint_service, 'get_checkpoint_service', lambda: checkpoints)
+    source = tmp_path / 'source.mp4'
+    source.write_bytes(b'source')
+    output = tmp_path / 'final.mp4'
+    output.write_bytes(b'x' * 1024)
+    voice = {'id': 'one', 'text': '第一句。', 'revision': 'r1', 'audio_path': 'original.wav'}
+    shots = [{'id': 0, 'start_time': 0, 'end_time': 3}]
+    project = {
+        'config': {'video_path': source.name, 'script': voice['text'], 'workbench': {}},
+        'result': {'previous_analysis': {'score': 1}},
+    }
+    request = {'strict_timeline': True, 'use_provided_script': True, 'script': voice['text'],
+               'voice_segments': [voice], 'precomputed_shots': shots, 'target_duration_seconds': 2}
+    service = commentary_service_enhanced.CommentaryServiceEnhanced.__new__(
+        commentary_service_enhanced.CommentaryServiceEnhanced)
+    service.db_manager = Mock()
+    service.db_manager.get_project.side_effect = lambda _: json.loads(json.dumps(project))
+
+    def update_project(_, data):
+        if change == 'write':
+            return None
+        project.update(data)
+        return project
+
+    service.db_manager.update_project.side_effect = update_project
+    service._emit_progress = Mock()
+    service._analyze_video = Mock(return_value={'summary': '分析结果'})
+    service._validated_voice_segment_records = Mock(return_value=[{**voice, 'voice_path': str(tmp_path / 'original.wav')}])
+    service._concat_existing_voice_segments = Mock(return_value='joined.wav')
+    service._build_workbench_storyboard = Mock(return_value=[{
+        'timeline_start': 0, 'timeline_end': 1, 'subtitle_text': voice['text'],
+    }])
+    service._register_project_artifacts = Mock()
+
+    def compose(*args):
+        project['config']['workbench']['latest_choice'] = '渲染期间更新且不应被覆盖'
+        project['result']['latest_result'] = True
+        if change == 'script':
+            project['config']['script'] = '新文案'
+        elif change == 'voices':
+            project['config']['workbench']['voice_segments'] = [{**voice, 'revision': 'r2'}]
+        elif change == 'source':
+            source.write_bytes(b'changed source')
+        args[3]['storyboard_timeline'][0]['strict_render'] = {
+            'render_id': 'strict-process', 'subtitle_path': str(tmp_path / 'strict.srt'),
+            'fps': 30, 'start_frame': 0, 'end_frame': 60, 'subtitle_text': voice['text'],
+        }
+        return str(output)
+
+    service._compose_final_video = compose
+    response = service.process_video('p', str(source), request, task_id='task')
+    if change:
+        assert response['code'] == 1
+        assert service.db_manager.update_task_status.call_args.args == ('task', 'failed')
+        assert not any(call.args[1] == 'completed' for call in service.db_manager.update_task_status.call_args_list)
+        assert 'strict_commentary_render' not in project['result']
+        return
+
+    assert response['code'] == 0, response
+    sync = project['config']['workbench']['puppet_sync']
+    assert sync['sync_id'] == 'strict-process'
+    assert sync['timeline'][0]['strict_render']['end_frame'] == 60
+    assert project['config']['workbench']['latest_choice'] == '渲染期间更新且不应被覆盖'
+    assert project['config']['workbench']['shot_segmentation']['shots'] == shots
+    persisted = project['result']
+    saved = persisted['strict_commentary_render']
+    assert persisted['previous_analysis'] == {'score': 1} and persisted['latest_result'] is True
+    assert persisted['sync_results']['audio_text_sync']['subtitle_segments'][0]['end'] == 2
+    assert (saved['source_video'], saved['source_size'], saved['source_mtime_ns']) == (
+        str(source.resolve()), source.stat().st_size, source.stat().st_mtime_ns)
+    assert response['data']['puppet_sync'] == sync
+    task_output = service.db_manager.update_task_status.call_args.kwargs['output_data']
+    assert task_output['puppet_sync'] == sync
+
+    service_for_export = commentary_service.CommentaryService.__new__(commentary_service.CommentaryService)
+    service_for_export.db_manager = service.db_manager
+    export = Mock(return_value={'native_jianying_project': False})
+    monkeypatch.setattr(jianying_detector, 'export_draft_package', export)
+    service_for_export.export_jianying_draft('p', [], draft_dir=str(tmp_path), strict_timeline=True, sync_id=sync['sync_id'])
+    assert export.call_args.kwargs['timeline'] == sync['timeline']
+    assert export.call_args.kwargs['render_id'] == sync['sync_id']
 
 
 def _ffmpeg() -> str:
@@ -58,27 +459,132 @@ def controller(tmp_path):
     return instance
 
 
-def test_tts_failure_stops_workflow_instead_of_dropping_narration(controller):
-    controller.tts_engine.synthesize.return_value = False
-    with pytest.raises(RuntimeError, match='音频生成失败'):
+@pytest.mark.parametrize('config, explicit, expected', [
+    ({}, None, 'bundled'),
+    ({}, None, 'missing-bundled'),
+    ({'bgm_enabled': False}, None, None),
+    ({'bgm_volume': 0}, None, None),
+    ({'bgm_path': 'custom'}, None, 'custom'),
+    ({'bgm_path': 'custom'}, 'explicit', 'explicit'),
+])
+def test_workflow_resolves_bgm(controller, tmp_path, monkeypatch, config, explicit, expected):
+    from backend.config import paths
+    audio_dir = tmp_path / 'bundled'
+    audio_dir.mkdir()
+    monkeypatch.setattr(paths, 'AUDIO_DIR', audio_dir)
+    bundled = audio_dir / '心理学治愈配乐.MP3'
+    if expected != 'missing-bundled':
+        bundled.write_bytes(b'audio')
+    custom = tmp_path / 'custom.mp3'
+    explicit_path = tmp_path / 'explicit.mp3'
+    custom.write_bytes(b'audio')
+    explicit_path.write_bytes(b'audio')
+    controller.config.update(config)
+    if config.get('bgm_path'):
+        controller.config['bgm_path'] = str(custom)
+    for step in ('_step1_analyze_video', '_step2_generate_script',
+                 '_step3_generate_voiceover', '_step4_clip_videos'):
+        setattr(controller, step, AsyncMock())
+    controller._step5_compose_final_video = AsyncMock(return_value='out.mp4')
+    asyncio.run(controller.auto_clip_workflow(
+        'source.mp4', bgm_path=str(explicit_path) if explicit else None))
+    actual = controller._step5_compose_final_video.call_args.args[2]
+    if expected == 'bundled':
+        assert actual == str(bundled)
+    else:
+        assert actual == ({'custom': str(custom), 'explicit': str(explicit_path)}.get(expected))
+
+
+def test_invalid_bgm_stops_before_analysis(controller, tmp_path):
+    controller.config['bgm_path'] = str(tmp_path / 'missing.mp3')
+    controller._step1_analyze_video = AsyncMock(side_effect=AssertionError('不应开始分析'))
+    with pytest.raises(FileNotFoundError, match='BGM'):
+        asyncio.run(controller.auto_clip_workflow('source.mp4'))
+    controller._step1_analyze_video.assert_not_called()
+
+
+@pytest.mark.parametrize('broken', [False, True])
+def test_composer_rejects_requested_unusable_bgm(real_video, tmp_path, monkeypatch, broken):
+    import backend.engine.video_composer as module
+    import backend.config.paths as paths
+    monkeypatch.setattr(paths, 'resolve_output_path', lambda path, **kwargs: Path(path))
+    bgm = tmp_path / 'bad.mp3'
+    if broken:
+        bgm.write_bytes(b'not audio')
+    clip = Mock()
+    clip.duration = 1.0
+    clip.size = (320, 240)
+    clip.without_audio.return_value = clip
+    clip.write_videofile.side_effect = lambda filename, **kwargs: Path(filename).write_bytes(b'video')
+    monkeypatch.setattr(module, 'VideoFileClip', Mock(return_value=clip))
+    monkeypatch.setattr(module, 'AudioFileClip', Mock(side_effect=ValueError('invalid audio')))
+    monkeypatch.setattr(module.VideoComposer, '_validate_output', Mock())
+    with pytest.raises(RuntimeError, match='BGM'):
+        module.VideoComposer(use_smart_volume=False).merge_materials(
+            real_video, None, str(tmp_path / 'out.mp4'), bgm_path=str(bgm),
+            options={'subtitle_enabled': False, 'keep_original_audio': False})
+    clip.write_videofile.assert_not_called()
+    clip.close.assert_called_once()
+
+
+def test_tts_failure_reports_causes_and_removes_partial_audio(controller, tmp_path):
+    controller.tts_engine.available_engines = ['edge-tts', 'gtts']
+    controller.tts_engine.default_engine = 'edge-tts'
+
+    def fail(text, output_path, engine=None, voice=None):
+        Path(output_path).write_bytes(b'partial audio')
+        Path(output_path).with_suffix('.timestamps.json').write_text('{}')
+        controller.tts_engine.last_error = 'Google unavailable' if engine == 'gtts' else 'Edge refused'
+        return False
+
+    controller.tts_engine.synthesize.side_effect = fail
+    with pytest.raises(RuntimeError, match='Narration segment 1') as error:
         asyncio.run(controller._step3_generate_voiceover({'narrations': [{'text': 'hello'}]}))
+    assert 'Edge refused' in str(error.value)
+    assert 'Google unavailable' in str(error.value)
+    assert not list((tmp_path / 'audio').glob('*'))
+    controller.audio_normalizer.normalize_audio_lufs.assert_not_called()
+
+
+def test_tts_secondary_provider_success_records_fallback_notice(controller, tmp_path):
+    """主引擎失败、gTTS 成功 → 记录英文回退提示，段正常产出。"""
+
+    def synth(text, output_path, engine=None, voice=None):
+        if engine == 'gtts':
+            Path(output_path).write_bytes(b'gtts audio')
+            return True
+        return False
+
+    controller.tts_engine.synthesize.side_effect = synth
+    controller.tts_engine.available_engines = ['edge-tts', 'gtts']
+    controller.tts_engine.last_error = 'Edge unavailable'
+    controller.audio_normalizer.normalize_audio_lufs.return_value = False
+    from backend.engine.auto_clip_controller import capture_tts_notices
+    with capture_tts_notices() as notices:
+        audio_files = asyncio.run(
+            controller._step3_generate_voiceover({'narrations': [{'text': 'hello'}]})
+        )
+    assert Path(audio_files[0]['audio_path']).is_file()
+    assert notices and 'Google TTS' in notices[-1]
+    with capture_tts_notices() as next_notices:
+        assert next_notices == []
 
 
 def test_empty_video_clips_report_failure(controller):
-    with pytest.raises(ValueError, match='视频片段'):
+    with pytest.raises(ValueError, match='Video clip list'):
         asyncio.run(controller._step5_compose_final_video([], [], None, 'out.mp4'))
 
 
 def test_partial_clip_failure_stops_workflow(controller):
     controller.clipper.batch_clip_videos.return_value = ['one.mp4']
     script = {'narrations': [{'time_range': '0s-1s'}, {'time_range': '1s-2s'}]}
-    with pytest.raises(RuntimeError, match='剪辑'):
+    with pytest.raises(RuntimeError, match='clips created'):
         asyncio.run(controller._step4_clip_videos('source.mp4', script))
 
 
 def test_mismatched_audio_count_reports_failure(controller, real_video, real_audio):
     """提供了配音但数量与片段不齐 → 明确报错，不静默丢弃缺段。"""
-    with pytest.raises(ValueError, match='配音数量不一致'):
+    with pytest.raises(ValueError, match='narration audio counts do not match'):
         asyncio.run(controller._step5_compose_final_video(
             [real_video, real_video], [{'audio_path': real_audio}], None, 'out.mp4'))
 
@@ -86,7 +592,7 @@ def test_mismatched_audio_count_reports_failure(controller, real_video, real_aud
 def test_missing_export_is_not_reported_as_success(controller, real_video, tmp_path):
     """合成器返回了路径但文件未落盘 → 必须报"最终视频导出失败"，不误报成功。"""
     controller.composer.merge_materials.return_value = str(tmp_path / 'out.mp4')
-    with pytest.raises(RuntimeError, match='最终视频'):
+    with pytest.raises(RuntimeError, match='Final video export failed'):
         asyncio.run(controller._step5_compose_final_video([real_video], [], None, 'out.mp4'))
 
 
@@ -111,7 +617,7 @@ def test_later_missing_audio_is_not_silently_dropped(
     first = tmp_path / 'first.mp3'
     shutil.copy(real_audio, first)
     second = tmp_path / 'missing.mp3'
-    with pytest.raises(RuntimeError, match='第2段配音文件不存在'):
+    with pytest.raises(RuntimeError, match='Narration audio for segment 2'):
         asyncio.run(controller._step5_compose_final_video(
             [real_video, real_video],
             [{'audio_path': str(first)}, {'audio_path': str(second)}],
@@ -165,6 +671,249 @@ def test_puppet_missing_voice_fails_but_no_voice_stays_silent(
     else:
         assert engine.render_timeline(real_video, timeline, str(tmp_path / 'out.mp4'))
         assert any('生成配音空白段' in label for label in commands)
+
+
+def test_narration_language_instruction_forces_output_language():
+    from backend.engine.script_generator import (
+        ScriptGenerator,
+        narration_language_instruction,
+    )
+    assert 'English' in narration_language_instruction('en')
+    assert 'English' in narration_language_instruction('en-US')
+    assert narration_language_instruction('zh') == ''
+    assert narration_language_instruction(None) == ''
+
+    captured = {}
+
+    def fake_provider(prompt):
+        captured['prompt'] = prompt
+        return '{"segments": []}'
+
+    generator = ScriptGenerator(text_generator=fake_provider)
+    vision = {
+        'scenes': [{'id': 0, 'start_time': 0.0, 'end_time': 2.0, 'duration': 2.0}],
+        'descriptions': [{'description': 'a cat'}],
+    }
+    generator.generate_script(vision_analysis=vision, narration_language='en')
+    assert 'MUST be written in English' in captured['prompt']
+
+    captured.clear()
+    generator.generate_script(vision_analysis=vision)
+    assert 'Output language' not in captured['prompt']
+
+
+def test_step2_passes_narration_language_to_script_generator(controller, tmp_path):
+    analysis = {'overall_activity_summaries': [
+        {'time_range': '00:00:00-00:00:02', 'motion_score': 0.5, 'summary': 's'}
+    ]}
+    (tmp_path / 'analysis.json').write_text(json.dumps(analysis), encoding='utf-8')
+    controller.script_generator = Mock()
+    controller.script_generator.generate_script.return_value = {'segments': []}
+    controller.config['narration_language'] = 'ja'
+    asyncio.run(controller._step2_generate_script(str(tmp_path / 'analysis.json')))
+    assert controller.script_generator.generate_script.call_args.kwargs['narration_language'] == 'ja'
+
+
+@pytest.mark.parametrize('language', ['en', 'en-US', 'fr'])
+def test_script_word_budget_preserves_reasonable_narration(language):
+    from backend.engine.script_generator import ScriptGenerator
+
+    text = 'Extraordinary adventures reveal beautiful landscapes beyond familiar mountain villages.'
+    generator = ScriptGenerator(text_generator=lambda prompt: json.dumps({
+        'segments': [{'scene_id': 0, 'text': text}],
+    }))
+    result = generator.generate_script(
+        {'scenes': [{'id': 0, 'start_time': 0, 'end_time': 4}]},
+        duration=4, narration_language=language)
+
+    assert result['segments'][0]['text'] == text
+    assert 'warning' not in result['segments'][0]
+
+
+@pytest.mark.parametrize('segment_duration, target_duration', [(2, 20), (20, 2)])
+def test_script_word_budget_truncates_only_at_complete_words(segment_duration, target_duration):
+    from backend.engine.script_generator import ScriptGenerator
+
+    text = 'Extraordinary adventures reveal beautiful landscapes beyond familiar mountain villages today.'
+    generator = ScriptGenerator(text_generator=lambda prompt: json.dumps({
+        'segments': [{'scene_id': 0, 'text': text}],
+    }))
+    result = generator.generate_script(
+        {'scenes': [{'id': 0, 'start_time': 0, 'end_time': segment_duration}]},
+        duration=target_duration, narration_language='en')
+
+    segment = result['segments'][0]
+    assert segment['text'] == ' '.join(text.split()[:5])
+    assert segment['warning'].isascii()
+    assert 'shortened' in segment['warning'].lower()
+
+
+@pytest.mark.parametrize('language', [None, 'zh', 'zh-CN', 'ja', 'ko'])
+def test_script_word_budget_keeps_cjk_character_behavior(language):
+    from backend.engine.script_generator import ScriptGenerator
+
+    text = '这是一个需要保持原有中文裁剪行为的测试文案'
+    generator = ScriptGenerator(text_generator=lambda prompt: json.dumps({
+        'segments': [{'scene_id': 0, 'text': text}],
+    }))
+    result = generator.generate_script(
+        {'scenes': [{'id': 0, 'start_time': 0, 'end_time': 2}]},
+        duration=2, narration_language=language)
+
+    assert result['segments'][0]['text'] == text[:7]
+    assert result['char_limit'] == 7
+
+
+def test_script_prompt_keeps_scene_evidence_after_filtering_and_reordering():
+    from backend.engine.script_generator import ScriptGenerator
+
+    analysis = {
+        'scenes': [{'id': 42, 'start_time': 8, 'end_time': 12},
+                   {'id': 10, 'start_time': 0, 'end_time': 4}],
+        'descriptions': [{'timestamp': 2, 'description': '旧版海滩描述'},
+                         {'scene_id': 20, 'timestamp': 9, 'description': '已裁掉的画面'},
+                         {'scene_id': '42', 'description': '基础描述',
+                          'enhanced_description': '油灯下的地图'},
+                         {'description': '没有关联的描述'}],
+        'objects': [{'timestamp': 5, 'objects': [{'class': 'car'}]},
+                    {'start_time': 8, 'end_time': 12, 'objects': [{'class': 'map'}]}],
+        'emotions': [{'timestamp': 2, 'mood': 'happy'},
+                     {'scene_id': 42, 'emotion': 'warm'}],
+    }
+    generator = ScriptGenerator()
+
+    markdown = generator._convert_analysis_to_markdown(analysis)
+    first, second = markdown.split('## 片段 2')
+    assert all(text in first for text in ('油灯下的地图', 'map', 'warm'))
+    assert all(text in second for text in ('旧版海滩描述', 'happy'))
+    assert '旧版海滩描述' not in first and '油灯下的地图' not in second
+    for prompt in (markdown, generator._build_prompt(analysis, 'professional', None, None)):
+        assert all(text in prompt for text in ('油灯下的地图', '旧版海滩描述', 'map', 'warm'))
+        assert all(text not in prompt for text in ('已裁掉的画面', '没有关联的描述', '基础描述', 'car'))
+    assert generator._format_vision_analysis(analysis) == markdown
+    assert generator.collect_scene_evidence(analysis)[0] == {
+        'scene_id': 42, 'start_time': 8, 'end_time': 12,
+        'descriptions': ['油灯下的地图'], 'objects': ['map'], 'emotions': ['warm'],
+    }
+
+
+def test_vision_analyzer_links_evidence_to_sampled_scene(monkeypatch):
+    from types import SimpleNamespace
+    from backend.engine import vision_analyzer
+
+    analyzer = vision_analyzer.VisionAnalyzer.__new__(vision_analyzer.VisionAnalyzer)
+    analyzer.logger = vision_analyzer.logger
+    analyzer.yolo_available = True
+    monkeypatch.setattr(vision_analyzer.cv2, 'VideoCapture', lambda _: SimpleNamespace(
+        isOpened=lambda: False, release=lambda: None,
+    ))
+    monkeypatch.setattr(analyzer, 'extract_keyframes', lambda *args, **kwargs: [
+        {'image': object(), 'timestamp': 5.5, 'scene_id': 95},
+    ])
+    monkeypatch.setattr(analyzer, 'generate_description', lambda *args: '地图')
+    monkeypatch.setattr(analyzer, 'detect_objects', lambda _: [{'class': 'map'}])
+    monkeypatch.setattr(analyzer, 'analyze_emotion', lambda _: 'warm')
+
+    analysis = analyzer.analyze_video('unused.mp4', precomputed_scenes=[
+        {'id': 7, 'start_time': 0, 'end_time': 4},
+        {'scene_id': 95, 'start_time': 4, 'end_time': 8},
+    ])
+
+    assert analysis['scenes'][1]['id'] == 95
+    for field, key, value in [('descriptions', 'description', '地图'),
+                              ('objects', 'objects', [{'class': 'map'}]),
+                              ('emotions', 'emotion', 'warm')]:
+        row, = analysis[field]
+        assert (row['scene_id'], row['timestamp'], row[key]) == (95, 5.5, value)
+
+
+@pytest.mark.parametrize('fenced', [False, True])
+def test_strict_script_preserves_raw_fields_and_uses_only_selected_rules(fenced):
+    from backend.engine.script_generator import ScriptGenerator
+
+    raw = {'segments': [{'scene_id': 3, 'start_time': 40, 'end_time': 50,
+                         'text': '这段解说不应被缩短或与输入时间轴强制对齐'}]}
+    response = json.dumps(raw)
+    if fenced:
+        response = f'```json\n{response}\n```'
+    prompts = []
+    generator = ScriptGenerator(text_generator=lambda prompt: prompts.append(prompt) or response)
+    result = generator.generate_script(
+        {'scenes': [{'id': 3, 'start_time': 0, 'end_time': 1}],
+         'descriptions': [{'scene_id': 3, 'description': '油灯'}],
+         'summary': '不可使用的全片摘要'},
+        duration=1, hook_type='suspense', custom_prompt='直入主题，不设钩子。', strict_output=True,
+    )
+
+    metadata = result.pop('metadata')
+    assert metadata['request_status'] == 'success'
+    assert result == raw
+    prompt, = prompts
+    assert all(text in prompt for text in ('直入主题，不设钩子。', '油灯', 'start_time', 'segments'))
+    assert all(text not in prompt for text in ('不可使用的全片摘要', '黄金三秒', '悬念钩子'))
+
+
+@pytest.mark.parametrize('review', ['repair', 'reject', 'invalid', 'offline', 'legacy'])
+def test_enhanced_script_reviews_each_sentence_against_its_shot(review):
+    from backend.engine.script_generator import ScriptGenerator
+    from backend.services.commentary_service_enhanced import CommentaryScriptError, CommentaryServiceEnhanced
+
+    evidence = '她捡起桌上的蓝杯，放进水槽。'
+    draft = {'opening': '', 'closing': '', 'segments': [
+        {'scene_id': 2, 'start_time': 0, 'end_time': 4, 'text': '她拿起蓝杯。她砸碎了杯子。'},
+    ]}
+    revised = {**draft, 'segments': [{**draft['segments'][0], 'text': evidence}]}
+    support = lambda index: {'id': index, 'evidence': evidence}
+    replies = [draft]
+    if review in {'repair', 'reject'}:
+        replies += [{'supported': [support(1)], 'unsupported': [2]}, revised,
+                    {'supported': [support(1)] if review == 'repair' else [],
+                     'unsupported': [] if review == 'repair' else [1]}]
+    elif review == 'invalid':
+        replies.append({'supported': [support(1), {'id': 2, 'evidence': '画面里有碎玻璃。'}], 'unsupported': []})
+    elif review == 'offline':
+        replies.append(RuntimeError('provider unavailable'))
+    prompts = []
+
+    def provider(prompt):
+        index = len(prompts)
+        prompts.append(prompt)
+        reply = replies[index]
+        if isinstance(reply, Exception):
+            raise reply
+        return json.dumps(reply)
+
+    service = CommentaryServiceEnhanced.__new__(CommentaryServiceEnhanced)
+    service.global_state = Mock()
+    service.global_state.create_script_generator.return_value = ScriptGenerator(text_generator=provider)
+    config = {'strict_timeline': review != 'legacy', 'structure': 'direct', 'length': 'auto', 'target_duration_seconds': 4}
+    vision = {'scenes': [{'id': 2, 'start_time': 0, 'end_time': 4}],
+              'descriptions': [{'scene_id': 2, 'description': evidence}]}
+    if review in {'reject', 'invalid', 'offline'}:
+        with pytest.raises(CommentaryScriptError, match='证据复核'):
+            service._generate_script(vision, config, 'task')
+    else:
+        result = service._generate_script(vision, config, 'task')
+        assert result['segments'] == (draft if review == 'legacy' else revised)['segments']
+    assert len(prompts) == len(replies)
+    if review != 'legacy':
+        assert '她砸碎了杯子。' in prompts[1] and evidence in prompts[1]
+        assert 'supported' in prompts[1] and 'unsupported' in prompts[1]
+    if review in {'repair', 'reject'}:
+        assert '纠正上一稿' in prompts[2] and '证据复核' in prompts[2]
+
+
+@pytest.mark.parametrize('response', [
+    '前缀 {"segments": []}', '```json\n{"segments": []}\n```\n后缀',
+    '```json\n{"segments": []}', '{"segments": [], "value": NaN}',
+])
+def test_strict_script_rejects_non_json_and_incomplete_fences(response):
+    from backend.config.ai_config import AIResponseError
+    from backend.engine.script_generator import ScriptGenerator
+
+    generator = ScriptGenerator(text_generator=lambda _: response)
+    with pytest.raises(AIResponseError):
+        generator.generate_script({}, strict_output=True)
 
 
 @pytest.mark.parametrize('case', ['accepted', 'weak', 'forged', 'wrong_time', 'unverified_title',

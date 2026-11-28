@@ -862,7 +862,7 @@ class ScriptGenerator:
         )
 
     def _call_provider(self, prompt: str, *, strict_output: bool = False) -> str:
-        """调用所选服务；兼容网关仅依赖提示词约束 JSON，不强加 response_format。
+        """调用所选服务；严格输出时向兼容网关请求 JSON 对象。
 
         注意：所有 provider 都显式设置超时（默认180s）+ 详细日志，避免网关慢响导致
         整个剪辑流程卡死在“文案生成中”。
@@ -928,6 +928,7 @@ class ScriptGenerator:
                     ],
                     temperature=0.7,
                     timeout=DEFAULT_TIMEOUT,
+                    **({'response_format': {'type': 'json_object'}} if strict_output else {}),
                 )
                 content = (response.choices[0].message.content or '') if response.choices else ''
                 self.logger.info(

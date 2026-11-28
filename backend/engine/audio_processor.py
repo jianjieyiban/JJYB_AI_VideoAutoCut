@@ -55,7 +55,7 @@ class AudioProcessor:
                 output_path
             ]
             
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             
             if result.returncode == 0:
                 logger.info(f'✅ 音频剪切成功: {output_path}')
@@ -98,7 +98,7 @@ class AudioProcessor:
                 output_path
             ]
             
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
             list_file.unlink(missing_ok=True)
             
             if result.returncode == 0:
@@ -141,7 +141,7 @@ class AudioProcessor:
                 output_path
             ]
             
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
             
             if result.returncode == 0:
                 logger.info(f'✅ 音频混合成功: {output_path}')
@@ -178,7 +178,7 @@ class AudioProcessor:
                 output_path
             ]
             
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             
             if result.returncode == 0:
                 logger.info(f'✅ 音量调整成功: {output_path}')
@@ -216,7 +216,7 @@ class AudioProcessor:
                 output_path
             ]
             
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            result = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             
             if result.returncode == 0:
                 logger.info(f'✅ 格式转换成功: {output_path}')

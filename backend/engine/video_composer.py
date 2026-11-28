@@ -21,7 +21,7 @@ from loguru import logger
 # 导入路径配置
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 try:
-    from config.paths import (
+    from backend.config.paths import (
         DEFAULT_FONT,
         DEFAULT_FONT_SIZE,
         DEFAULT_FONT_COLOR,
@@ -103,7 +103,7 @@ class VideoComposer:
             use_smart_volume: 是否使用智能音量调整（AudioNormalizer）
         """
         if not MOVIEPY_AVAILABLE:
-            raise RuntimeError("MoviePy未安装，无法使用视频合成功能")
+            raise RuntimeError("MoviePy is not installed; video composition is unavailable")
 
         self.use_smart_volume = use_smart_volume and AUDIO_NORMALIZER_AVAILABLE
 
@@ -204,12 +204,12 @@ class VideoComposer:
         strict_voiceover = options.get('strict_voiceover', False)
         strict_subtitles = options.get('strict_subtitles', False)
         if strict_voiceover and (not audio_path or not os.path.isfile(audio_path)):
-            raise RuntimeError(f'必需的配音文件不存在: {audio_path}')
+            raise RuntimeError(f'Required narration audio file not found: {audio_path}')
         if strict_subtitles and (
             not options.get('subtitle_enabled', True) or not subtitle_path
             or not self._is_valid_subtitle_file(subtitle_path)
         ):
-            raise RuntimeError(f'必需的字幕未启用或文件无效: {subtitle_path}')
+            raise RuntimeError(f'Required subtitles are disabled or the file is invalid: {subtitle_path}')
 
         # 音量参数
         voice_volume = options.get('voice_volume', AudioVolumeConfig.VOICE_VOLUME)
@@ -559,9 +559,9 @@ class VideoComposer:
             except Exception as e:
                 logger.error(f"加载配音音频失败: {e}")
                 if strict_voiceover:
-                    raise RuntimeError(f'必需的配音加载失败: {e}') from e
+                    raise RuntimeError(f'Failed to load required narration audio: {e}') from e
         elif strict_voiceover:
-            raise RuntimeError(f'必需的配音文件不存在: {audio_path}')
+            raise RuntimeError(f'Required narration audio file not found: {audio_path}')
 
         # 2. 添加原声
         if original_audio is not None:
@@ -569,7 +569,9 @@ class VideoComposer:
             logger.info(f"已添加视频原声")
 
         # 3. 添加BGM
-        if bgm_path and os.path.exists(bgm_path):
+        if bgm_path and bgm_volume > 0:
+            if not os.path.isfile(bgm_path):
+                raise RuntimeError(f'BGM file not found: {bgm_path}')
             try:
                 bgm_clip = AudioFileClip(bgm_path)
                 resources.append(bgm_clip)
@@ -581,7 +583,7 @@ class VideoComposer:
                 audio_tracks.append(bgm_clip)
                 logger.info(f"已添加BGM，音量: {bgm_volume}")
             except Exception as e:
-                logger.error(f"添加BGM失败: {e}")
+                raise RuntimeError(f'BGM loading or mixing failed: {e}') from e
 
         # 4. 添加与花字时间轴同步的原创音效（显式启用才生效）
         flower_sfx_enabled = bool(options.get('flower_sound_effects', options.get('sound_effects_enabled', False)))
@@ -649,10 +651,10 @@ class VideoComposer:
             except Exception as e:
                 logger.error(f"处理字幕失败: {e}")
                 if strict_subtitles:
-                    raise RuntimeError(f'必需的字幕渲染失败: {e}') from e
+                    raise RuntimeError(f'Required subtitle rendering failed: {e}') from e
                 logger.warning("字幕处理失败，继续生成无字幕视频")
         elif strict_subtitles:
-            raise RuntimeError(f'必需的字幕未启用或文件无效: {subtitle_path}')
+            raise RuntimeError(f'Required subtitles are disabled or the file is invalid: {subtitle_path}')
         elif not subtitle_enabled:
             logger.info("字幕已禁用，跳过字幕处理")
         elif not subtitle_path:
@@ -759,25 +761,25 @@ class VideoComposer:
         """使用 FFprobe 验证最终成片，避免把不完整文件标记为成功。"""
         # 1. 检查文件存在性和大小
         if not os.path.isfile(output_path):
-            raise RuntimeError('输出视频文件未生成')
+            raise RuntimeError('Output video file was not generated')
         file_size = os.path.getsize(output_path)
         if file_size <= 0:
-            raise RuntimeError('输出视频文件为空')
+            raise RuntimeError('Output video file is empty')
         
         # 2. 最小文件大小检查（防止生成不完整文件）
         min_size = 10 * 1024  # 10KB
         if file_size < min_size:
-            raise RuntimeError(f'输出视频文件过小 ({file_size} bytes < {min_size} bytes)，可能生成不完整')
+            raise RuntimeError(f'Output video file is too small ({file_size} bytes < {min_size} bytes); it may be incomplete')
         
         try:
             result = subprocess.run(
                 ['ffprobe', '-v', 'error', '-show_entries', 
                  'format=duration,size:stream=codec_type,codec_name,width,height', 
                  '-of', 'json', output_path],
-                capture_output=True, text=True, timeout=30, check=False
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=False
             )
             if result.returncode != 0:
-                raise RuntimeError(result.stderr.strip() or 'FFprobe 无法读取输出视频')
+                raise RuntimeError(result.stderr.strip() or 'FFprobe failed to read the output video')
             
             info = json.loads(result.stdout or '{}')
             streams = info.get('streams') or []
@@ -786,7 +788,7 @@ class VideoComposer:
             # 3. 检查视频流
             video_streams = [s for s in streams if s.get('codec_type') == 'video']
             if not video_streams:
-                raise RuntimeError('输出视频缺少视频流')
+                raise RuntimeError('Output video has no video stream')
             
             video_stream = video_streams[0]
             video_width = video_stream.get('width', 0)
@@ -796,7 +798,7 @@ class VideoComposer:
             if require_audio:
                 audio_streams = [s for s in streams if s.get('codec_type') == 'audio']
                 if not audio_streams:
-                    raise RuntimeError('输出视频缺少音频流')
+                    raise RuntimeError('Output video has no audio stream')
                 logger.info(f"✅ 音频流验证通过: {audio_streams[0].get('codec_name')}")
             
             # 5. 检查视频时长
@@ -804,7 +806,7 @@ class VideoComposer:
             if duration_str:
                 duration = float(duration_str)
                 if duration <= 0:
-                    raise RuntimeError('输出视频时长无效')
+                    raise RuntimeError('Output video duration is invalid')
                 
                 # 如果提供了预期时长，检查偏差
                 if expected_duration and expected_duration > 0:
@@ -823,9 +825,9 @@ class VideoComposer:
             
             logger.info(f"✅ 输出文件大小: {file_size / (1024*1024):.2f}MB")
         except FileNotFoundError as exc:
-            raise RuntimeError('未找到 FFprobe，无法验证输出视频') from exc
+            raise RuntimeError('FFprobe not found; cannot validate the output video') from exc
         except (ValueError, json.JSONDecodeError) as exc:
-            raise RuntimeError(f'无法解析输出视频信息: {exc}') from exc
+            raise RuntimeError(f'Cannot parse output video info: {exc}') from exc
 
     def _validate_volume(self, volume: float, name: str) -> float:
         """
@@ -962,7 +964,7 @@ class VideoComposer:
         subtitles = self._parse_srt_file(subtitle_path)
         if not subtitles:
             if strict:
-                raise RuntimeError(f'必需的字幕解析结果为空: {subtitle_path}')
+                raise RuntimeError(f'Required subtitle parse result is empty: {subtitle_path}')
             logger.warning(f"字幕文件解析结果为空，跳过字幕渲染: {subtitle_path}")
             return video_clip
 
@@ -1002,7 +1004,7 @@ class VideoComposer:
                 resources.append(clip)
 
         if strict and not text_clips:
-            raise RuntimeError('必需的字幕没有可渲染的时间区间')
+            raise RuntimeError('Required subtitles have no renderable time range')
 
         # 合成视频和字幕
         final_clip = CompositeVideoClip([video_clip, *text_clips])
@@ -1044,7 +1046,7 @@ class VideoComposer:
             )
         except Exception as e:
             if strict:
-                raise RuntimeError(f'创建必需的字幕片段失败: {e}') from e
+                raise RuntimeError(f'Failed to create required subtitle clip: {e}') from e
             logger.warning(f"创建字幕片段失败，使用简化参数: {e}")
             _clip = TextClip(
                 text=phrase,

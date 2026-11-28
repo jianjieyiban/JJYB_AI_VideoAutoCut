@@ -16,8 +16,11 @@ import asyncio
 import math
 import subprocess
 import tempfile
+import uuid
 from fractions import Fraction
 from functools import partial
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Dict, List, Optional, Any
 from pathlib import Path
 from datetime import datetime
@@ -45,6 +48,19 @@ except ImportError:
     from subtitle_generator import SubtitleGenerator
     from audio_normalizer import AudioNormalizer
     from audio_processor import AudioProcessor
+
+
+_tts_notices = ContextVar('tts_notices', default=None)
+
+
+@contextmanager
+def capture_tts_notices():
+    notices = []
+    token = _tts_notices.set(notices)
+    try:
+        yield notices
+    finally:
+        _tts_notices.reset(token)
 
 
 class AutoClipController:
@@ -205,6 +221,18 @@ class AutoClipController:
         total_steps = 5
 
         try:
+            if not self.config.get("bgm_enabled", True) or self.config.get("bgm_volume", 0.3) == 0:
+                bgm_path = None
+            else:
+                from backend.config.paths import AUDIO_DIR
+                bgm_path = bgm_path or self.config.get("bgm_path")
+                if bgm_path:
+                    if not Path(bgm_path).is_file():
+                        raise FileNotFoundError(f"BGM file not found: {bgm_path}")
+                    bgm_path = str(bgm_path)
+                else:
+                    bundled_bgm = AUDIO_DIR / "心理学治愈配乐.MP3"
+                    bgm_path = str(bundled_bgm) if bundled_bgm.is_file() else None
             # 步骤1: 视频分析
             if progress_callback:
                 progress_callback(1, total_steps, "分析视频内容...")
@@ -297,7 +325,8 @@ class AutoClipController:
             vision_analysis=vision_analysis,
             hook_type=hook_type,
             use_viral_prompts=use_viral_prompts,
-            custom_prompt=self.config.get('custom_prompt')
+            custom_prompt=self.config.get('custom_prompt'),
+            narration_language=self.config.get('narration_language')
         )
 
         # 转换为narration_script格式
@@ -388,7 +417,7 @@ class AutoClipController:
 
             # 生成音频（使用统一TTSEngine接口）
             if not text.strip():
-                raise ValueError(f"第{i+1}条解说文案为空，无法与视频片段对齐")
+                raise ValueError(f"Narration segment {i + 1} has empty text and cannot be aligned with a video clip")
 
             logger.info(f"  生成音频 {i+1}/{len(narrations)}: {audio_filename}")
             ok = self.tts_engine.synthesize(
@@ -397,8 +426,32 @@ class AutoClipController:
                 engine=self.config.get('tts_provider', None),
                 voice=tts_voice
             )
+            provider = self.config.get('tts_provider') or self.tts_engine.default_engine or 'edge-tts'
             if not ok or not audio_path.exists():
-                raise RuntimeError(f"音频生成失败: {audio_filename}")
+                errors = [f'{provider}: {self.tts_engine.last_error or "no audio produced"}']
+                audio_path.unlink(missing_ok=True)
+                audio_path.with_suffix('.timestamps.json').unlink(missing_ok=True)
+                if provider != 'gtts' and 'gtts' in self.tts_engine.available_engines:
+                    ok = self.tts_engine.synthesize(
+                        text=text, output_path=str(audio_path), engine='gtts', voice=tts_voice
+                    )
+                    if ok and audio_path.is_file() and audio_path.stat().st_size > 0:
+                        notices = _tts_notices.get()
+                        if notices is not None:
+                            notices.append(
+                                f'Narration segment {i + 1}: {provider} failed; fell back to Google TTS.'
+                            )
+                    else:
+                        errors.append(f'Google TTS: {self.tts_engine.last_error or "no audio produced"}')
+                else:
+                    ok = False
+                if not ok or not audio_path.is_file() or audio_path.stat().st_size == 0:
+                    audio_path.unlink(missing_ok=True)
+                    audio_path.with_suffix('.timestamps.json').unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f'Narration segment {i + 1}: audio generation failed ({"; ".join(errors)}). '
+                        'No silent substitute was used.'
+                    )
 
             boundaries = []
             sidecar_path = audio_path.with_suffix('.timestamps.json')
@@ -463,7 +516,7 @@ class AutoClipController:
         )
 
         if len(video_clips) != len(clip_list):
-            raise RuntimeError(f"视频剪辑失败: 成功{len(video_clips)}/{len(clip_list)}个片段")
+            raise RuntimeError(f"Video clipping failed: {len(video_clips)}/{len(clip_list)} clips created")
 
         logger.success(f"✅ 视频剪辑完成，共{len(video_clips)}个片段")
         return video_clips
@@ -480,20 +533,20 @@ class AutoClipController:
         logger.info("🎞️ 步骤5/5: 合成最终视频")
 
         if not video_clips:
-            raise ValueError("视频片段列表为空")
+            raise ValueError("Video clip list is empty")
 
         narrations = (narration_script or {}).get('narrations', [])
         # 空配音/空文案 = 纯画面导出（合法）；只有"提供了但不齐"才拒绝，
         # 避免无解说场景被数量检查误伤，也防止缺段被静默跳过。
         if audio_files and len(audio_files) != len(video_clips):
-            raise ValueError("视频片段与配音数量不一致，无法逐段对齐")
+            raise ValueError("Video clips and narration audio counts do not match; cannot align segment by segment")
         if narrations and len(narrations) != len(video_clips):
-            raise ValueError("视频片段与解说文案数量不一致，无法逐段对齐")
+            raise ValueError("Video clips and narration script counts do not match; cannot align segment by segment")
 
         # 1. 先规范为零起点、统一帧率的纯视频，再以实际帧数建立公共时间轴。
         target_fps = Fraction(str(self.config.get('fps', 30)))
         if target_fps <= 0:
-            raise ValueError('输出帧率必须大于0')
+            raise ValueError('Output frame rate must be greater than 0')
         normalized_clips = []
         clip_durations = []
         for i, clip in enumerate(video_clips):
@@ -502,29 +555,29 @@ class AutoClipController:
                 subprocess.run(
                     [self.audio_processor.ffmpeg_path, '-hide_banner', '-loglevel', 'error',
                      '-i', str(clip), '-map', '0:v:0', '-an',
-                     '-vf', f'fps={target_fps},setpts=PTS-STARTPTS',
+                     '-vf', f'setpts=PTS-STARTPTS,fps={target_fps}', '-r', str(target_fps),
                      '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
                      '-video_track_timescale', str(target_fps.numerator),
                      '-movie_timescale', str(target_fps.numerator), '-y', str(normalized)],
-                    capture_output=True, text=True, timeout=300, check=True
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, check=True
                 )
                 video_probe = subprocess.run(
                     ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-count_frames',
                      '-show_entries', 'stream=nb_read_frames,avg_frame_rate,start_time',
                      '-of', 'json', str(normalized)],
-                    capture_output=True, text=True, timeout=300, check=True
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300, check=True
                 )
                 stream = json.loads(video_probe.stdout)['streams'][0]
                 frames = int(stream['nb_read_frames'])
                 actual_fps = Fraction(stream['avg_frame_rate'])
                 start_time = float(stream['start_time'])
                 if frames <= 0 or actual_fps != target_fps or not math.isfinite(start_time) or abs(start_time) > 0.000001:
-                    raise ValueError('规范视频的帧数、帧率或时间起点无效')
+                    raise ValueError('Normalized video has invalid frame count, frame rate, or start time')
                 duration = float(frames / actual_fps)
                 if not math.isfinite(duration) or duration <= 0.1:
-                    raise ValueError('规范视频帧时长无效')
+                    raise ValueError('Normalized video has an invalid frame duration')
             except (subprocess.SubprocessError, OSError, ValueError, KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
-                raise RuntimeError(f'第{i+1}段视频规范化或帧时长读取失败: {exc}') from exc
+                raise RuntimeError(f'Failed to normalize clip {i + 1} or read its frame duration: {exc}') from exc
             normalized_clips.append(str(normalized))
             clip_durations.append(duration)
 
@@ -554,21 +607,21 @@ class AutoClipController:
                 narration = narrations[i] if i < len(narrations) else {}
                 audio_path = Path(audio.get('audio_path') or '')
                 if not audio_path.is_file():
-                    raise RuntimeError(f"第{i+1}段配音文件不存在: {audio_path}")
+                    raise RuntimeError(f"Narration audio for segment {i + 1} not found: {audio_path}")
                 try:
                     probe = subprocess.run(
                         ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
                          '-of', 'default=noprint_wrappers=1:nokey=1', str(audio_path)],
-                        capture_output=True, text=True, timeout=30, check=True
+                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=True
                     )
                     audio_duration = float(probe.stdout.strip())
                 except (subprocess.SubprocessError, OSError, ValueError) as exc:
-                    raise RuntimeError(f"无法读取第{i+1}段配音时长: {exc}") from exc
+                    raise RuntimeError(f"Cannot read duration of narration segment {i + 1}: {exc}") from exc
                 if not math.isfinite(duration) or duration <= 0.1 or not math.isfinite(audio_duration) or audio_duration <= 0:
-                    raise ValueError(f"第{i+1}段视频或配音时长无效: 视频={duration}, 配音={audio_duration}")
+                    raise ValueError(f"Invalid duration for segment {i + 1}: video={duration}, narration={audio_duration}")
                 speed = max(1.0, audio_duration / (duration - 0.1))
                 if speed > 2.0:
-                    raise ValueError(f"第{i+1}段配音过长，需加速 {speed:.2f} 倍才能适配视频；请缩短文案或延长片段")
+                    raise ValueError(f"Narration segment {i + 1} is too long and would need {speed:.2f}x speed to fit; shorten the text or extend the clip")
                 command.extend(['-i', str(audio_path)])
                 filters.append(
                     f'[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,'
@@ -581,7 +634,7 @@ class AutoClipController:
                         end = float(boundary['end'])
                         if not (math.isfinite(start) and math.isfinite(end) and
                                 0 <= start < end <= audio_duration):
-                            raise ValueError('边界超出配音时长或无效')
+                            raise ValueError('Subtitle boundary exceeds narration duration or is invalid')
                         transformed_boundaries.append({
                             **boundary, 'start': elapsed + start / speed,
                             'end': elapsed + end / speed
@@ -599,11 +652,11 @@ class AutoClipController:
                            f'concat=n={len(audio_files)}:v=0:a=1[out]')
             command.extend(['-filter_complex', ';'.join(filters), '-map', '[out]', '-c:a', 'pcm_s16le', '-y', str(merged_audio_path)])
             try:
-                result = subprocess.run(command, capture_output=True, text=True, timeout=300)
+                result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=300)
             except (subprocess.SubprocessError, OSError) as exc:
-                raise RuntimeError(f"逐段配音对齐失败: {exc}") from exc
+                raise RuntimeError(f"Failed to align narration audio segment by segment: {exc}") from exc
             if result.returncode != 0 or not merged_audio_path.is_file() or merged_audio_path.stat().st_size == 0:
-                raise RuntimeError(f"逐段配音对齐失败: {result.stderr}")
+                raise RuntimeError(f"Failed to align narration audio segment by segment: {result.stderr}")
             merged_audio = merged_audio_path
             logger.info(f"配音对齐完成: {merged_audio}")
         else:
@@ -621,12 +674,12 @@ class AutoClipController:
                 )
                 logger.success(f"✅ 字幕生成完成: {subtitle_path}")
             except Exception as e:
-                raise RuntimeError(f"字幕生成失败: {e}") from e
+                raise RuntimeError(f"Subtitle generation failed: {e}") from e
 
         # 4. 生成最终输出文件名
         if not output_filename:
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            output_filename = f"auto_clip_{timestamp}.mp4"
+            output_filename = f"auto_clip_{timestamp}_{uuid.uuid4().hex}.mp4"
 
         final_output = self.output_dir / output_filename
 
@@ -653,7 +706,7 @@ class AutoClipController:
         )
 
         if not result or not final_output.is_file() or final_output.stat().st_size == 0:
-            raise RuntimeError(f"最终视频导出失败: {final_output}")
+            raise RuntimeError(f"Final video export failed: {final_output}")
 
         logger.success(f"✅ 最终视频合成完成: {final_output}")
         return str(final_output)

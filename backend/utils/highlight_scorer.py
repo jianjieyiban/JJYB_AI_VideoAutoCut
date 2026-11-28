@@ -146,7 +146,9 @@ def _get_face_cascade():
 def _detect_face_in_image(path_str: str) -> bool:
     try:
         import cv2
-        img = cv2.imread(path_str)
+        import numpy as np
+        data = Path(path_str).read_bytes()
+        img = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
         if img is None:
             return False
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
@@ -252,7 +254,8 @@ def load_or_detect_shots(segmenter, video_path: str, **kwargs) -> List[Dict[str,
     except OSError:
         return segmenter.detect_shots(video_path, **kwargs)
 
-    cfg_tag = f't{int(bool(getattr(segmenter, "use_transnetv2", False)))}'
+    # Do not reuse cached shots produced with an inclusive end timestamp.
+    cfg_tag = f'v2-t{int(bool(getattr(segmenter, "use_transnetv2", False)))}'
     cache_dir = Path(PROJECT_ROOT) / 'temp' / 'shot_cache'
     cache_file = cache_dir / f'{Path(video_path).stem}-{int(mtime)}-{cfg_tag}.json'
 

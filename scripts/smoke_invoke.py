@@ -1,120 +1,111 @@
 #!/usr/bin/env python3
-"""冻结二进制冒烟（文件重定向版，规避管道假死）：
-- fake path  -> 验证全量 import 链（报 No module named 即 FAIL）
-- real video -> 完整 auto_clip 管线（AI 用本机 config 密钥，仅本地不入包）
+"""冻结二进制文件 stdin 冒烟：仅校验协议响应与新生成的非空输出文件。
+
+文件 stdin 无法回答 sampling/createMessage 等反向 RPC；不模拟宿主 sampling，
+也不代表宿主端到端或媒体可解码性验证。不读取个人配置或密钥。
+用法：python scripts/smoke_invoke.py EXE VIDEO [TIMEOUT_SECONDS]
 """
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
-PROJECT = Path(__file__).resolve().parents[1]
-TMP = PROJECT / "temp" / "smoke"
 
-
-def read_local_keys() -> dict:
-    cfg = {}
-    cand = PROJECT / "config" / "ai_config.json"
-    try:
-        cfg = json.loads(cand.read_text(encoding="utf-8"))
-    except Exception:
-        pass
-
-    def dig(d):
-        if not isinstance(d, dict):
-            return {}
-        hit = {}
-        for prefix in ("custom_openai", "openai"):
-            k, b, m = f"{prefix}_api_key", f"{prefix}_base_url", f"{prefix}_model"
-            if d.get(k) and d.get(b) and d.get(m):
-                hit = {"llm_api_key": d[k], "llm_base_url": d[b], "llm_model": d[m]}
-                break
-        if hit:
-            return hit
-        for v in d.values():
-            hit = dig(v) or hit
-        return hit
-    return dig(cfg)
+def validate_responses(responses: dict, frames: list) -> None:
+    expected = {frame['id']: frame['method'] for frame in frames}
+    if set(responses) != set(expected):
+        raise RuntimeError('missing or unexpected response ID')
+    for req_id, method in expected.items():
+        frame = responses[req_id]
+        if (frame.get('jsonrpc') != '2.0' or 'method' in frame
+                or type(frame.get('id')) is not type(req_id) or frame['id'] != req_id):
+            raise RuntimeError(f'invalid {method} response')
+        if 'error' in frame or not isinstance(frame.get('result'), dict):
+            raise RuntimeError(f'{method} returned error or invalid result')
+        if method == 'invoke' and frame['result'].get('success') is not True:
+            raise RuntimeError('invoke did not report success')
 
 
 def run_frames(exe: Path, frames: list, timeout: int, tag: str) -> dict:
-    TMP.mkdir(parents=True, exist_ok=True)
-    fin = TMP / f"{tag}_in.jsonl"
-    fout = TMP / f"{tag}_out.jsonl"
-    ferr = TMP / f"{tag}_err.log"
-    fin.write_text("".join(json.dumps(f, ensure_ascii=False) + "\n" for f in frames), encoding="utf-8")
-    t0 = time.time()
-    with open(fin, "rb") as fi, open(fout, "wb") as fo, open(ferr, "wb") as fe:
-        try:
-            rc = subprocess.run([str(exe)], stdin=fi, stdout=fo, stderr=fe,
-                                timeout=timeout, cwd=str(exe.parent)).returncode
-        except subprocess.TimeoutExpired:
-            print(f"[{tag}] TIMEOUT after {timeout}s")
-            rc = -1
-    print(f"[{tag}] elapsed={time.time()-t0:.1f}s rc={rc}")
-    resp = {}
-    for line in fout.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = line.strip()
-        if line.startswith("{"):
+    t0 = time.monotonic()
+    # Requests and child logs are temporary and never echoed (they may contain secrets).
+    with tempfile.TemporaryDirectory(prefix='jjyb-smoke-') as directory:
+        root = Path(directory)
+        fin, fout, ferr = root / 'in.jsonl', root / 'out.jsonl', root / 'err.log'
+        fin.write_text(''.join(json.dumps(f, ensure_ascii=False) + '\n' for f in frames), encoding='utf-8')
+        with fin.open('rb') as fi, fout.open('wb') as fo, ferr.open('wb') as fe:
             try:
-                fr = json.loads(line)
-                resp[fr.get("id")] = fr
+                rc = subprocess.run([str(exe)], stdin=fi, stdout=fo, stderr=fe,
+                                    timeout=timeout, cwd=str(exe.parent)).returncode
+            except subprocess.TimeoutExpired:
+                raise RuntimeError(f'[{tag}] timeout after {timeout}s; file stdin cannot answer reverse RPC') from None
+        print(f'[{tag}] elapsed={time.monotonic()-t0:.1f}s rc={rc}')
+        if rc != 0:
+            raise RuntimeError(f'[{tag}] process exited with code {rc}')
+        responses = {}
+        for line in fout.read_text(encoding='utf-8', errors='replace').splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                frame = json.loads(line)
             except json.JSONDecodeError:
-                pass
-    tail = ferr.read_text(encoding="utf-8", errors="replace")[-900:]
-    print(f"[{tag}] stderr tail:\n{tail}")
-    return resp
+                raise RuntimeError('invalid JSON on protocol stdout') from None
+            if not isinstance(frame, dict):
+                raise RuntimeError('invalid protocol frame')
+            if 'method' in frame:
+                if 'id' in frame:
+                    raise RuntimeError('file stdin cannot answer reverse RPC (including sampling/createMessage)')
+                continue
+            req_id = frame.get('id')
+            if type(req_id) not in (int, str) or req_id in responses:
+                raise RuntimeError('invalid or duplicate response ID')
+            responses[req_id] = frame
+        validate_responses(responses, frames)
+        return responses
 
 
 def main() -> int:
-    exe = Path(sys.argv[1])
-    video = Path(sys.argv[2])
-    timeout = int(sys.argv[3]) if len(sys.argv) > 3 else 900
-    assert exe.is_file(), f"exe not found: {exe}"
-    real = video.is_file()
-
-    # 1) import-chain smoke (fake path)
-    r1 = run_frames(exe, [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2.0"}},
-        {"jsonrpc": "2.0", "id": 2, "method": "invoke",
-         "params": {"tool": "auto_clip",
-                    "arguments": {"video_path": "Z:\\nope_missing.mp4", "config": {}}}},
-    ], 300, "fake")
-    err1 = json.dumps(r1.get(2, {}), ensure_ascii=False)
-    if "No module named" in err1:
-        print("SMOKE_FAIL_MISSING_MODULE")
+    if len(sys.argv) not in (3, 4):
+        print('Usage: smoke_invoke.py EXE VIDEO [TIMEOUT_SECONDS]')
         return 1
-    print("IMPORT_CHAIN_OK (business error, no missing module)")
-
-    if not real:
-        print("SMOKE_PASS_IMPORT_ONLY")
+    print('FILE_STDIN_SMOKE: no reverse RPC/sampling support; NOT host end-to-end validation')
+    try:
+        exe = Path(sys.argv[1]).resolve()
+        video = Path(sys.argv[2]).resolve()
+        timeout = int(sys.argv[3]) if len(sys.argv) == 4 else 900
+        if not exe.is_file() or not video.is_file() or timeout <= 0:
+            raise RuntimeError('require existing EXE and input VIDEO, and positive timeout')
+        frames = [
+            {'jsonrpc': '2.0', 'id': 1, 'method': 'initialize',
+             'params': {'protocolVersion': '2.0'}},
+            {'jsonrpc': '2.0', 'id': 2, 'method': 'invoke',
+             'params': {'tool': 'auto_clip', 'arguments': {'video_path': str(video), 'config': {}}}},
+        ]
+        started_ns = time.time_ns()
+        responses = run_frames(exe, frames, timeout, 'invoke')
+        validate_responses(responses, frames)
+        data = responses[2]['result'].get('data')
+        outp = data.get('output_video') if isinstance(data, dict) else None
+        if not isinstance(outp, str) or not outp.strip():
+            raise RuntimeError('invoke did not return output_video')
+        output = Path(outp)
+        if not output.is_absolute():
+            output = exe.parent / output
+        output = output.resolve()
+        if not output.is_file() or output.samefile(video):
+            raise RuntimeError('output_video must exist and differ from input')
+        stat = output.stat()
+        if stat.st_size <= 0 or stat.st_mtime_ns < started_ns:
+            raise RuntimeError('output_video must be nonempty and freshly written during this invocation')
+        print('SMOKE_FILE_PASS (protocol + fresh nonempty output only; media not probed)')
         return 0
-
-    # 2) full pipeline smoke (real video + local keys)
-    keys = read_local_keys()
-    r2 = run_frames(exe, [
-        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2.0"}},
-        {"jsonrpc": "2.0", "id": 2, "method": "invoke",
-         "params": {"tool": "auto_clip",
-                    "arguments": {"video_path": str(video), "config": keys}}},
-    ], timeout, "full")
-    fr = r2.get(2, {})
-    if fr.get("error"):
-        msg = json.dumps(fr["error"], ensure_ascii=False)
-        print("FULL_INVOKE_ERROR:", msg[:400])
-        if "No module named" in msg:
-            print("SMOKE_FAIL_MISSING_MODULE")
-            return 1
-        print("SMOKE_WEAK_PASS (import chain OK; pipeline error above)")
-        return 0
-    data = (fr.get("result") or {}).get("data") or {}
-    outp = data.get("output_video") or data.get("video_path")
-    ok = outp and Path(outp).is_file()
-    print(f"OUTPUT: {outp} exists={bool(ok)}")
-    print("SMOKE_FULL_PASS" if ok else "SMOKE_PASS_NO_FILE")
-    return 0 if ok else 1
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f'SMOKE_FAIL: {exc}')
+        return 1
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     sys.exit(main())

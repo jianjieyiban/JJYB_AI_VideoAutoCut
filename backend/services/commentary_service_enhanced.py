@@ -584,13 +584,23 @@ class CommentaryServiceEnhanced:
                 or workbench.get('puppet_sync') != initial_workbench.get('puppet_sync')):
             raise ValueError('分镜或同步结果已有修改，请重新生成逐句同步结果')
 
+        current_options = CommentaryService._commentary_config_sync_options(config)
+        if current_options != CommentaryService._commentary_config_sync_options(initial_config):
+            raise ValueError('分镜或同步设置已有修改，请重新生成逐句同步结果')
+        # 完整处理的故事板不穿插原声；记录其实际开关，不继承其他同步入口的开关。
+        plan = {**current_options['original_audio_plan'], 'enabled': False}
+        if request_config.get('original_audio_volume') is not None:
+            plan['volume'] = request_config['original_audio_volume']
+        sync_options = CommentaryService._commentary_sync_options(shots, target, plan)
         shot_data = {**(request_config.get('shot_segmentation') or {}), **shot_data, 'shots': shots}
         workbench.update(voice_segments=voices, shot_segmentation=shot_data, puppet_sync=sync)
-        config.update(video_path=current_source or str(source), script=current_script or request_script, workbench=workbench)
+        config.update(video_path=current_source or str(source), script=current_script or request_script,
+                      workbench=workbench, target_duration_seconds=sync_options['target_duration_seconds'],
+                      original_audio_plan=sync_options['original_audio_plan'])
         saved = {
             **sync, 'source_video': str(source), 'source_size': source_stat.st_size,
             'source_mtime_ns': source_stat.st_mtime_ns, 'bgm_path': '',
-            'voice_snapshot': voice_snapshot, 'script': config['script'],
+            'voice_snapshot': voice_snapshot, 'script': config['script'], 'sync_options': sync_options,
         }
         result = self._saved_project_dict(project.get('result'))
         result.update(result_data, puppet_sync=sync, puppet_output_path=output_path,
@@ -908,8 +918,10 @@ class CommentaryServiceEnhanced:
                 raise AIConfigurationError('本机 ASR 不可用，请检查 faster-whisper 依赖及完整的本机模型文件。') from None
             # Capability probes send only synthetic content, before decoding any source frames/audio.
             writer('本机能力检查：请回复 OK。')
-            describe([(0., np.zeros((32, 32, 3), dtype=np.uint8)),
-                      (1., np.full((32, 32, 3), 255, dtype=np.uint8))])
+            probe_action = describe([(0., np.zeros((32, 32, 3), dtype=np.uint8)),
+                                     (1., np.full((32, 32, 3), 255, dtype=np.uint8))])
+            if probe_action is not None:
+                raise AIResponseError('本机视觉模型自检失败：把纯色画面的亮度变化误判为动作。请更换本机视觉模型后重试。')
 
         # Use the supplied shots, or OpenCV scene detection (not TransNetV2).
         accuracy = str(config.get('sceneAccuracy') or config.get('scene_accuracy') or 'medium').lower()
@@ -923,9 +935,20 @@ class CommentaryServiceEnhanced:
         if automated:
             duration = results['duration']
             scenes = results['scenes']
+            # OpenCV 分镜时间保留三位小数，仅允许毫秒舍入误差，不容忍丢帧。
+            tolerance = 0.000501
             if (not math.isfinite(duration) or duration <= 0
-                    or any(not 0 <= scene['start_time'] < scene['end_time'] <= duration for scene in scenes)):
+                    or any(not 0 <= scene['start_time'] < scene['end_time'] <= duration + tolerance
+                           for scene in scenes)):
                 raise CommentaryInputError('本机镜头时间超出原片，请检查预计算镜头。')
+            covered_until = 0.0
+            for scene in sorted(scenes, key=lambda item: item['start_time']):
+                start = scene['start_time']
+                if start > covered_until + tolerance:
+                    raise CommentaryInputError(f'本机镜头未覆盖原片 {covered_until:.3f}–{start:.3f} 秒，请重新分镜。')
+                covered_until = max(covered_until, scene['end_time'])
+            if covered_until < duration - tolerance:
+                raise CommentaryInputError(f'本机镜头未覆盖原片 {covered_until:.3f}–{duration:.3f} 秒，请重新分镜。')
             self._emit_progress(task_id, 15, '正在本机分析原片多帧动作...')
             results['descriptions'] = analyzer.collect_local_actions(str(source), scenes, results['fps'], describe)
         self._emit_progress(task_id, 25, '正在本机转写原视频对白...')
@@ -1031,8 +1054,7 @@ class CommentaryServiceEnhanced:
                 else:
                     stage_pct = 50.0
                     message = str(progress_or_msg)
-                # 画面分析占总体进度的 18% -> 48% 区间，占比 30 个百分点
-                overall = int(round(18 + stage_pct / 100.0 * 30))
+                overall = int(round(6 + stage_pct / 100.0 * 12))
                 self._emit_progress(task_id, overall, message)
 
             results = self.vision_analyzer.analyze_video(
@@ -1138,7 +1160,7 @@ class CommentaryServiceEnhanced:
                         descriptions_by_frame[location] = description
                     description['enhanced_description'] = enhanced_desc.strip()
                     enhanced_count += 1
-                    self._emit_progress(task_id, 10 + i * 2, f'分析关键帧 {i + 1}...')
+                    self._emit_progress(task_id, 18 + 6 * (i + 1) // len(keyframes), f'分析关键帧 {i + 1}...')
                 results['descriptions'] = descriptions
                 if enhanced_count > 0:
                     results['cloud_vision'] = {

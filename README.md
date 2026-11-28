@@ -42,9 +42,9 @@
 
 JJYB_AI智剪是一款面向视频创作者的本地桌面优先 AI 视频创作工具。它把素材分析、智能分镜、解说文案、语音生成、音画同步、字幕、混剪和成片导出组织在同一个工作流中，尽量减少在多个工具之间来回搬运素材。前端基于 Flask + PyWebView，视频渲染依赖 FFmpeg，项目数据保存在本地 SQLite。
 
-**最新正式版**：v3.4.8 · **预览版**：[v3.4.9](https://github.com/jianjieyiban/JJYB-AI-ZhiJian/releases/tag/v3.4.9)（本机整集解说尚未通过真实整集验收）
+**最新正式版**：[v3.4.8（公开 Releases）](https://github.com/jianjieyiban/JJYB_AI_VideoAutoCut/releases) · **v3.4.9 为未发布候选**，本机整集解说仅为预览能力，尚未通过真实整集验收。旧发布草稿已删除，不是下载或升级入口。
 
-本次修复连续生成配音时的文件覆盖、IndexTTS2 音频格式、试听与原创解说时长，以及批量配音结果与输入的对应关系。混剪草稿只引用成片实际保留的片段，草稿配音不写入混剪成片。原创解说严格同步样片已在剪映专业版 11.8 打开并重开；IndexTTS2 已通过本机离线短句合成与解码验证，应用内克隆流程、CapCut 和整集自动解说尚未通过验收。详见 [发布说明](RELEASE_NOTES.md)。
+v3.4.8 修复了配音文件覆盖、IndexTTS2 音频格式、试听与原创解说时长、批量配音结果错位，以及混剪草稿引用与成片不一致的问题。候选相关记录中的样片、独立模型验证与真实整集验收不是一回事，详见 [发布说明](RELEASE_NOTES.md)。
 
 > **📘 新手必读**：[完整使用教程](docs/使用教程.md) —— 三大核心功能 + 编辑器 + 后台全部界面的详细操作教程。
 
@@ -178,11 +178,13 @@ JJYB_AI智剪是一款面向视频创作者的本地桌面优先 AI 视频创作
 
 ### 方式一：Release 包（推荐）
 
-1. 从 [GitHub Releases](https://github.com/jianjieyiban/JJYB_AI_VideoAutoCut/releases) 下载最新版本的 `JJYB_AI_VideoAutoCut-vX.X.X-source.zip`。
-2. 解压到任意目录。
+1. 从 [GitHub Releases](https://github.com/jianjieyiban/JJYB_AI_VideoAutoCut/releases) 下载 v3.4.8 正式版附件 `JJYB_AI_VideoAutoCut-v3.4.8-source.zip`（源码包，不是独立 EXE 安装包）。
+2. 解压后进入包含 `requirements.txt` 的目录，安装带 Python Launcher 的 Python。
 3. 安装 Python 依赖：`py -3 -m pip install -r requirements.txt`。
-4. 安装 [FFmpeg](https://ffmpeg.org/download.html) 并加入 PATH。
+4. 安装 [FFmpeg](https://ffmpeg.org/download.html)，将其 `bin` 目录加入 PATH。
 5. 双击 `启动应用.bat` 启动。
+
+升级前先备份配置、数据库、素材与输出。在设置的**稳定版**通道检查更新；一键升级失败时，可解压正式源码包至新目录，确认启动后再迁移数据。详见[使用教程](docs/使用教程.md)。v3.4.9 候选不通过更新器获取。
 
 ### 方式二：从源码构建
 
@@ -217,14 +219,14 @@ ffprobe -version
 双击 `启动应用.bat`，或在项目根目录执行：
 
 ```powershell
-py -3 frontend\app.py
+py -3 -X utf8 -u frontend\app.py
 ```
 
-应用会尝试打开 PyWebView 桌面窗口。服务可用时也可访问 `http://127.0.0.1:5000`。
+应用会尝试打开 PyWebView 桌面窗口。服务可用时也可访问 `http://127.0.0.1:5000`。如需限制应用只监听本机，在启动终端设置 `$env:APP_HOST = '127.0.0.1'`；如更改了监听端口，访问和自检时使用实际端口。
 
 退出时关闭窗口，或在启动终端按 `Ctrl + C`。
 
-### 首次配置
+### 首次配置（普通模式）
 
 1. 打开 **系统设置**：`/settings`。
 2. 填写至少一个文本模型的 API Key、Base URL 与模型名（推荐使用"自定义 OpenAI 兼容"）。
@@ -345,6 +347,10 @@ py -3 scripts/maintenance.py --apply
 用于 AI 封面生成。支持 10 种渠道：custom_openai（推荐）、openai、qwen、baidu、tencent、chatglm、doubao、minimax、siliconflow、openrouter。
 
 > **重要**：三类模型的 API Key、Base URL 和模型名完全独立配置，不会互相干扰。请在设置页面的对应卡片中填写。
+
+### 本机整集解说预览（仅未发布候选）
+
+若已有 v3.4.9 候选源码，请在独立目录按[教程的配置、自检与排查](docs/使用教程.md#37-本机整集解说预览配置自检与排查)操作。启动前启用 `JJYB_COMMENTARY_LOCAL_ONLY=1`，准备本机转写和说话人模型，并显式配置视觉与文案服务的数字回环端点和模型 ID；普通设置页里的 API Key 和 Base URL 不用于这条分析与写稿链路。回环自检或短片成功不等于整集验收。该路径不回退云端，但不会强制后续配音或其他工具离线；选用联网 TTS 前请确认可以把稿件交给该服务。
 
 ### 配置 IndexTTS2 本地声音复刻（可选）
 
@@ -680,7 +686,6 @@ py -3 -c "import ast; ast.parse(open('backend/services/commentary_service_enhanc
 
 | 版本 | 日期 | 主要更新 |
 |---|---|---|
-| v3.4.9（预览） | 2026-11-28 | 本机整集解说：原片取证、按规则生成和整稿复核，未通过真实整集验收 |
 | v3.4.8 | 2026-11-18 | 修复配音文件覆盖、IndexTTS2 格式、Coqui 参数传递、试听与解说时长及批量结果错位；混剪草稿只引用成片保留的片段 |
 | v3.4.7 | 2026-11-11 | 修复原创慢放截短与配音缺失静默继续；混剪保存实际应用 BGM 和原声替换状态，草稿导出与成片一致；多格式导出拒绝素材越界及时间线时长冲突，修复 Windows 文件 URI；全量 123 项测试通过，客户端打开兼容性仍需实机验收 |
 | v3.4.6 | 2026-11-10 | 修复导出失败误报成功、原生草稿配音偏移/原声重复、指定目录被替换、通用包时长与素材引用；重写多格式导出（Premiere 变速 timeremap/rate 子节点、FCPXML 资源映射与帧率、EDL 变速显式拒绝、CapCut JSON 素材与速度、文件 URL 百分号编码、通用时间线推导）。全量 110 项测试与真实媒体端到端冒烟通过；客户端打开兼容性需在目标客户端验收，版本检测不作为可打开结论 |
