@@ -118,13 +118,14 @@ def smart_segment_shots():
     except ValueError as exc:
         return jsonify({'code': 1, 'msg': str(exc), 'data': None}), 400
     force = bool(data.get('force', False))
+    local_only = os.getenv('JJYB_COMMENTARY_LOCAL_ONLY') == '1' or data.get('local_only') is True
 
     # 1) 先查内存：同视频已存在 pending/running/completed 任务则直接复用（未 force 时）
     existing = None
     existing_task_id = None
     with _smart_segment_tasks_lock:
         for tid, t in _smart_segment_tasks.items():
-            if t.get('video_path') != video_path:
+            if t.get('video_path') != video_path or bool(t.get('local_only')) != local_only:
                 continue
             st = t.get('status')
             if st in ('pending', 'running'):
@@ -160,6 +161,7 @@ def smart_segment_shots():
         'error': None,
         'cancel_requested': False,
         'video_path': video_path,
+        'local_only': local_only,
         'created_at': time.time(),
         'updated_at': time.time(),
     }
@@ -210,9 +212,9 @@ def smart_segment_shots():
                 video_path=video_path,
                 threshold=float(data.get('threshold', 0.5)),
                 min_scene_len_sec=float(data.get('min_scene_len_sec', 0.4)),
-                use_transnetv2=bool(data.get('use_transnetv2', True)),
+                use_transnetv2=not local_only and bool(data.get('use_transnetv2', True)),
                 export_keyframes=bool(data.get('export_keyframes', True)),
-                max_shots=data.get('max_shots'),
+                max_shots=None if local_only else data.get('max_shots'),
                 progress_callback=report,
                 cancel_callback=cancel_callback,
             )
@@ -345,6 +347,7 @@ def puppet_sync_commentary():
             project_id=data.get('project_id', ''),
             original_audio_mode=data.get('original_audio_mode', 'interval'),
             original_audio_ratio=data.get('original_audio_ratio'),
+            strict_timeline=data.get('strict_timeline') is True,
         )
 
         return jsonify({
@@ -361,6 +364,8 @@ def puppet_sync_commentary():
                 'msg': f'同步规划未完成: {str(e)}',
                 'data': {'unmatched_segments': e.unmatched_segments},
             }), 422
+        if isinstance(e, ValueError):
+            return jsonify({'code': 1, 'msg': f'同步失败: {e}', 'data': None}), 422
         logger.error(f'拟人化同步剪辑失败: {e}', exc_info=True)
         return jsonify({'code': 1, 'msg': f'同步失败: {str(e)}', 'data': None}), 500
 
@@ -439,7 +444,7 @@ def generate_single_voice():
         })
         result = commentary_service.generate_voices_from_script(
             script='', voice_config=voice_config,
-            segments=[{'id': seg.get('id'), 'index': seg.get('index', data.get('index', 0)), 'text': text}],
+            segments=[{**seg, 'text': text}],
             with_details=True,
         )
         generated = (result.get('segments') or result.get('voices') or [None])[0]
@@ -559,6 +564,8 @@ def export_jianying_draft():
             bgm_path=data.get('bgm_path', ''),
             project_name=data.get('project_name', ''),
             flower_config=data.get('flower_config'),
+            strict_timeline=data.get('strict_timeline') is True,
+            sync_id=data.get('sync_id', ''),
         )
 
         native = bool(result.get('native_jianying_project'))

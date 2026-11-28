@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "3.4.8"
+    [string]$Version = "3.4.9"
 )
 
 $ErrorActionPreference = "Stop"
@@ -12,14 +12,15 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     throw "Git is required to build the source archive."
 }
 
-New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-if (Test-Path -LiteralPath $ArchivePath) {
-    Remove-Item -LiteralPath $ArchivePath -Force
-}
-
 Push-Location $ProjectRoot
 try {
-    git archive --format=zip --output=$ArchivePath --prefix="JJYB_AI_VideoAutoCut-v$Version/" HEAD
+    $TagRef = "refs/tags/v$Version"
+    $ReleaseCommit = git rev-parse --verify --quiet "$TagRef^{commit}"
+    if ($LASTEXITCODE -ne 0) {
+        throw "Release tag v$Version does not exist; refusing to package HEAD under a release version."
+    }
+    New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
+    git archive --format=zip --output=$ArchivePath --prefix="JJYB_AI_VideoAutoCut-v$Version/" $ReleaseCommit
     if ($LASTEXITCODE -ne 0) {
         throw "git archive failed with exit code $LASTEXITCODE"
     }

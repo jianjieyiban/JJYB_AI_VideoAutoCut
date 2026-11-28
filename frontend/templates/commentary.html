@@ -2427,7 +2427,6 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                         <textarea id="script" placeholder="点击"生成文稿"按钮，AI将根据视频分析结果和上述配置自动生成原创解说文案..." rows="10" style="border: 2px solid rgba(16,185,129,0.3);"></textarea>
                         <div style="color: #666; font-size: 13px; margin-top: 8px;">
                             <span>字数: <strong id="scriptCount" style="color: #10b981;">0</strong></span>
-                            <span style="margin-left: 20px;">AI原创度: <strong style="color: #10b981;">100%</strong></span>
                             <span id="scriptDurationHint" style="margin-left: 20px; color: #6b7280;"></span>
                         </div>
                     </div>
@@ -4454,7 +4453,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 <!-- 顶部操作条：批量操作 -->
                 <div style="padding:12px 14px;background:linear-gradient(135deg,#eff6ff,#eef2ff);border:1px solid #c7d2fe;border-radius:10px;margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
                     <button class="btn btn-secondary" type="button" onclick="syncScriptToVoiceWorkbench()" title="将上方已确认的解说文稿复制到下方配音编辑区，不会生成音频" style="padding:6px 12px;font-size:12.5px;">📥 同步上方解说文稿到编辑区</button>
-                    <button class="btn btn-secondary" type="button" onclick="refreshVoiceWorkbenchSegments()" title="按换行和句末标点自动拆分为配音段，方便逐段试听与重录" style="padding:6px 12px;font-size:12.5px;">🔪 自动按句切分（句子=一段）</button>
+                    <button class="btn btn-secondary" type="button" onclick="refreshVoiceWorkbenchSegments()" title="仅将尚未分段的纯文本按行建立配音段，不修改已有分段" style="padding:6px 12px;font-size:12.5px;">按行建立配音段</button>
                     <button class="btn btn-primary" type="button" onclick="batchRegenerateAllVoices()" title="补录没有音频的配音段" style="padding:6px 12px;font-size:12.5px;background:linear-gradient(135deg,#10b981,#059669);border:1px solid #047857;">🧰 批量补录缺失</button>
                     <button class="btn btn-secondary" type="button" onclick="batchRegenerateAllVoices('need')" title="重新生成标记为待重录的配音段" style="padding:6px 12px;font-size:12.5px;">🪚 批量重录(待刷新)</button>
                     <button class="btn btn-secondary" type="button" onclick="if(confirm('确定要全部重新生成所有未锁定配音段吗？已有的音频会被覆盖'))batchRegenerateAllVoices('all');" title="重新生成全部未锁定的配音段" style="padding:6px 12px;font-size:12.5px;">♻️ 全部重新生成</button>
@@ -4464,8 +4463,9 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     <div style="margin-left:auto;font-size:12.5px;color:#4f46e5;font-weight:600;" id="psVoiceSegmentsCount">共 0 段</div>
                 </div>
                 <div style="margin-bottom:10px;">
-                    <label style="font-weight:600;">解说文稿（按段编辑，空行会视为段落分隔）</label>
-                    <textarea id="psScript" rows="6" style="width:100%;font-family:Consolas, 'Microsoft YaHei', monospace;line-height:1.7;" oninput="updateVoiceSegmentCountFromScript()"></textarea>
+                    <label for="psScript" style="font-weight:600;">解说文稿（已建段时请在下方逐段编辑）</label>
+                    <textarea id="psScript" rows="6" aria-describedby="psBindingHelp" style="width:100%;font-family:Consolas, 'Microsoft YaHei', monospace;line-height:1.7;" oninput="updateVoiceSegmentCountFromScript()"></textarea>
+                    <small id="psBindingHelp">没有画面来源的段也能配音。同步前请先执行「智能分割」，再在下方每个未绑定段选择镜头并点击「确认绑定」。开头和结尾可以不生成；若不需要已生成的开头或结尾，可直接删除对应段。</small>
                 </div>
                 <!-- TTS 合成参数（JJYB-ZJ同款：语速/语调/风格/种子） -->
                 <div style="padding:12px 14px;border:1px solid #e5e7eb;border-radius:10px;background:linear-gradient(135deg,#f8fafc,#f1f5f9);margin-bottom:10px;">
@@ -4686,6 +4686,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
     <script>
         let currentProjectId = null;
         let currentTaskId = null;
+        let polledCommentaryTaskId = null;
         let currentOutputPath = null;
         let selectedLLM = 'system-default'; // 默认使用后台设置中已启用的文案模型
         let selectedVisionModel = 'custom-vision'; // 默认选择自定义视觉模型（首位）
@@ -5740,7 +5741,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             animation_explain: `你是一名动漫解说文案专家，擅长番剧、国漫、日漫等动漫解说文稿创作。\n\n创作要求：\n1. 开场必爆：高能战斗/悬念反转/灵魂拷问式开场。\n2. 角色称呼统一，配合梗和中二语气，避免跟原作出戏。\n3. 结构：背景设定→人物关系→主线推进→高能战斗→下集钩子。\n4. 热血台词+情绪拉满+画面卡点，配合战斗解说语气。\n\n项目：{PROJECT_NAME}\n目标时长：{TARGET_DURATION}秒`,
             documentary_explain: `你是一名纪录片解说文案专家，擅长科普、历史、人文、自然类纪录片解说文稿创作。\n\n创作要求：\n1. 语调深沉稳重，用词准确客观，兼具故事性与知识性。\n2. 开场设置宏大背景或核心问题，娓娓道来，层层递进。\n3. 结构：开篇引入→主体按时间/逻辑线展开→细节挖掘→升华总结。\n4. 避免口语化和夸张表达，保持纪录片调性；画面描述准确。\n5. 结尾升华主题，或给观众留下思考空间。\n\n项目：{PROJECT_NAME}\n目标时长：{TARGET_DURATION}秒\n场景分析：{SCENE_ANALYSIS}`,
             animal_world: `你是一名动物世界解说文案专家，擅长自然、野生动物、生物科普类视频解说文稿创作。\n\n创作要求：\n1. 开篇悬念：捕猎、危机、迁徙、繁殖等极具张力的场景切入。\n2. 风格：赵忠祥式沉稳大气，搭配画面精准描述，兼具科普性与故事性。\n3. 融合：生存环境、动物习性、生存法则、生命轮回、生态意义。\n4. 结尾升华生命意义或环保议题，引人深思。\n\n项目：{PROJECT_NAME}\n目标时长：{TARGET_DURATION}秒\n场景分析：{SCENE_ANALYSIS}`,
-            custom: `你是一名专业的视频解说文案专家。结合以下信息创作一份高质量的视频解说文稿。\n\n项目：{PROJECT_NAME}\n视频信息：{VIDEO_INFO}\n目标时长：{TARGET_DURATION}秒\n场景分析参考：{SCENE_ANALYSIS}\n\n创作要求：\n1. 黄金3秒开场钩子，留住观众。\n2. 结构清晰，层层递进；每段配镜头画面描述。\n3. 语言口语化、画面感强，避免书面腔。\n4. 节奏与目标时长匹配，结尾引导点赞关注。\n5. 文稿格式：按【场景01】【场景02】...分段；每段内包含【画面】【解说词】【字幕关键词】【备注（可选）】。`
+            custom: `你是一名专业的视频解说文案专家。结合以下信息创作一份高质量的视频解说文稿。\n\n项目：{PROJECT_NAME}\n视频信息：{VIDEO_INFO}\n目标时长：{TARGET_DURATION}秒\n场景分析参考：{SCENE_ANALYSIS}\n\n创作要求：\n1. 黄金3秒开场钩子，留住观众。\n2. 结构清晰，层层递进；每段配镜头画面描述。\n3. 语言口语化、画面感强，避免书面腔。\n4. 节奏与目标时长匹配，结尾引导点赞关注。\n5. 每段解说按对应镜头编排，正文只写可直接朗读的解说词，不写画面标签、字幕关键词或备注。`
         };
 
         function onTemplateSelectChange() {
@@ -8470,7 +8471,95 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             }
         }
 
-        // 调整文稿基调：复用已有视频分析结果，按新的情感基调重写文稿
+        function buildCommentaryScriptRequest({ previousRequest, tone } = {}) {
+            if (previousRequest) {
+                return {
+                    ...previousRequest,
+                    config: { ...previousRequest.config, emotion_tone: tone }
+                };
+            }
+            const value = (id, fallback = '') => document.getElementById(id)?.value || fallback;
+            const activePrompt = getActivePromptTemplate();
+            return normalizeBrandKeysInPayload({
+                llm_model: getSelectedLlmRequestValue(),
+                config: {
+                    project_name: value('projectName').trim(),
+                    style: value('scriptStyle', 'professional'),
+                    emotion_tone: value('emotionTone', 'neutral'),
+                    structure: value('scriptStructure', 'complete'),
+                    target_audience: value('targetAudience', 'general'),
+                    length: value('scriptLength', 'medium'),
+                    creativity: value('creativityLevel', 'moderate'),
+                    narration_mode: value('narrationMode', 'general'),
+                    hookType: value('hookType', 'auto'),
+                    template: activePrompt.template_key,
+                    custom_prompt: activePrompt.prompt_template,
+                    prompt_template_source: activePrompt.source,
+                    target_duration_seconds: getCommentaryScriptTargetDuration(),
+                    narrationStyle: value('cxNarrationStyle'),
+                    narrativeView: value('cxNarrativeView'),
+                    emotionDensity: value('cxEmotionDensity')
+                }
+            });
+        }
+
+        function getCommentaryScriptTargetDuration() {
+            if (document.getElementById('durationModeCommentary')?.value === 'full') return null;
+            const target = Number(window.commentaryTargetSeconds || window.sourceDurationSecondsCommentary || 0);
+            return Number.isFinite(target) && target > 0 ? target : null;
+        }
+
+        function getCommentaryVisionOptions() {
+            return {
+                vision_model: normalizeVisionModelBrand(selectedVisionModel),
+                scene_accuracy: document.getElementById('sceneAccuracy').value,
+                emotion_analysis: document.getElementById('emotionAnalysis').value
+            };
+        }
+
+        function getCommentaryVisionSignature(videoPath, videoFile, segmentation, options) {
+            return JSON.stringify([
+                videoPath, videoFile ? [videoFile.name, videoFile.size, videoFile.lastModified] : null,
+                segmentation.task_id || null, segmentation.shots,
+                options.vision_model, options.scene_accuracy, options.emotion_analysis
+            ]);
+        }
+
+        function getCurrentCommentaryVisionSignature() {
+            const videoPath = window.uploadedVideoPath;
+            const segmentation = window.psSegmentData;
+            const videoFile = document.getElementById('videoFile')?.files?.[0];
+            return videoPath && segmentation && getCommentaryVisionSignature(videoPath, videoFile, segmentation, getCommentaryVisionOptions());
+        }
+
+        async function requestCommentaryScript(request) {
+            const response = await API.post('/api/commentary/generate-script', {
+                ...request,
+                config: { ...request.config, strict_timeline: true }
+            });
+            if (!response || response.code !== 0) throw new Error(response?.msg || '文稿生成失败，请稍后重试。');
+            const script = response.data;
+            const clean = text => typeof text === 'string' ? text.trim() : '';
+            const body = Array.isArray(script?.segments) ? script.segments.map(segment => clean(segment?.text)) : [];
+            if (typeof script?.opening !== 'string' || typeof script?.closing !== 'string' || !body.length || body.some(text => !text)) {
+                throw new Error('未收到有效的文稿正文，请稍后重试。');
+            }
+            const text = [clean(script.opening), ...body, clean(script.closing)].filter(Boolean).join('\n\n');
+            return { script, text };
+        }
+
+        function applyGeneratedCommentaryScript(scriptEl, result, request) {
+            const { script, text } = result;
+            scriptEl.value = text;
+            window.psVoicesData = buildCommentaryVoiceSegments(script, window.uploadedVideoPath);
+            invalidateCommentarySync('AI 文稿已更新，请重新配音和同步。');
+            renderCommentaryVoiceState();
+            saveCommentaryWorkbenchState();
+            window.generatedScript = script;
+            window.commentaryLastScriptRequest = request;
+        }
+
+        // 调整文稿基调：复用已有视频分析结果，仅覆盖上次成功文稿请求的情感基调。
         async function adjustTone() {
             const scriptEl = document.getElementById('script');
             const scriptVal = scriptEl ? (scriptEl.value || '').trim() : '';
@@ -8479,35 +8568,18 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 return;
             }
 
-            if (!window.visionResults) {
-                Notification.warning('当前缺少视频分析结果，请先执行一次“AI生成文稿”。');
+            const previousRequest = window.commentaryLastScriptRequest;
+            const signature = getCurrentCommentaryVisionSignature();
+            if (!previousRequest || !signature || signature !== window.commentaryAnalyzedSignature) {
+                Notification.warning('当前视频、分镜或分析设置没有匹配的分析结果，请先执行“AI生成文稿”。');
                 return;
             }
 
-            const toneEl = document.getElementById('emotionTone');
-            const styleEl = document.getElementById('scriptStyle');
-            const structureEl = document.getElementById('scriptStructure');
-            const audienceEl = document.getElementById('targetAudience');
-            const lengthEl = document.getElementById('scriptLength');
-            const creativityEl = document.getElementById('creativityLevel');
-            const narrationEl = document.getElementById('narrationMode');
-
-            const tone = toneEl ? toneEl.value : 'neutral';
-
+            const tone = document.getElementById('emotionTone')?.value || 'neutral';
             Notification.info('正在根据新的情感基调重写解说文稿...');
 
             try {
-                const activePrompt = getActivePromptTemplate();
-                const config = {
-                    style: styleEl ? styleEl.value : 'professional',
-                    emotion_tone: tone,
-                    structure: structureEl ? structureEl.value : 'complete',
-                    target_audience: audienceEl ? audienceEl.value : 'general',
-                    length: lengthEl ? lengthEl.value : 'medium',
-                    creativity: creativityEl ? creativityEl.value : 'moderate',
-                    narration_mode: narrationEl ? narrationEl.value : 'general',
-                    template: document.getElementById('template') ? document.getElementById('template').value : 'custom'
-                };
+                const request = buildCommentaryScriptRequest({ previousRequest, tone });
 
                 const pgContainer = document.getElementById('scriptProgressContainer');
                 const pgFill = document.getElementById('scriptProgressFill');
@@ -8520,36 +8592,11 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     pgText.textContent = '正在准备重写文稿基调...';
                 }
 
-                const resp = await API.post('/api/commentary/generate-script', {
-                    vision_results: window.visionResults,
-                    llm_model: getSelectedLlmRequestValue(),
-                    config
-                });
-
-                if (resp.code !== 0 || !resp.data) {
-                    const friendly = simplifyBackendError(resp && resp.msg, '调整文稿基调失败，请稍后重试。');
-                    Notification.error(friendly);
-                    if (pgContainer && pgFill && pgText) {
-                        pgFill.style.width = '100%';
-                        pgFill.textContent = '失败';
-                        pgFill.style.background = 'linear-gradient(135deg, #f97373 0%, #ef4444 100%)';
-                        pgText.textContent = '调整文稿基调失败，请检查参数或稍后重试。';
-                    }
-                    return;
+                const result = await requestCommentaryScript(request);
+                if (getCurrentCommentaryVisionSignature() !== signature || window.commentaryLastScriptRequest !== previousRequest) {
+                    throw new Error('视频分析设置或文稿已更新，未应用本次重写。');
                 }
-
-                const script = resp.data;
-                const parts = [];
-                if (script.opening) parts.push(script.opening);
-                (script.segments || []).forEach((seg) => {
-                    if (seg && seg.text) parts.push(seg.text);
-                });
-                if (script.closing) parts.push(script.closing);
-
-                const scriptText = parts.join('\n\n');
-                scriptEl.value = scriptText;
-                updateScriptCount();
-                window.generatedScript = script;
+                applyGeneratedCommentaryScript(scriptEl, result, request);
 
                 Notification.success('✅ 文稿基调已根据新配置重写，请查看并微调。');
                 if (pgContainer && pgFill && pgText) {
@@ -8860,13 +8907,17 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
         }
 
         async function clearCommentaryVideoDerivedState(reason) {
-            await cancelSmartSegmentTask(reason || '视频已切换', true);
+            invalidateCommentarySync('视频已切换，请重新确认各段的画面绑定。');
+            (window.psVoicesData || []).forEach(clearCommentaryBinding);
             window.psSegmentData = null;
             window.commentaryShotsData = [];
             window.visionResults = null;
             window.commentaryAnalyzedSignature = null;
+            window.commentaryLastScriptRequest = null;
             const resultEl = document.getElementById('psSegmentResult');
             if (resultEl) resultEl.innerHTML = '';
+            if (window.psVoicesData?.length) renderCommentaryVoiceState();
+            await cancelSmartSegmentTask(reason || '视频已切换', true);
         }
 
         // 处理视频上传（选完文件后立刻上传后端，避免用户等 generateScript 时才上传）
@@ -9435,8 +9486,10 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             const message = '确定要清空当前解说文稿吗？\n\n此操作将删除当前解说文本，且无法恢复。';
 
             const doClear = () => {
-                scriptEl.value = '';
-                updateScriptCount();
+                window.psVoicesData = [];
+                invalidateCommentarySync('文稿已清空，请重新生成配音和同步。');
+                renderCommentaryVoiceState();
+                saveCommentaryWorkbenchState();
             };
 
             if (window.Notification && Notification.confirm) {
@@ -9452,24 +9505,25 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
         function applyCommentaryScriptChange(newText, source, options) {
             const text = String(newText || '').trim();
             if (!text) return false;
-            const opts = options || {};
-            const scriptEl = document.getElementById('script');
-            const psScriptEl = document.getElementById('psScript');
-            if (scriptEl) scriptEl.value = text;
-            if (psScriptEl) psScriptEl.value = text;
-            window.generatedScript = text;
-
-            // 文案改变后，旧配音与旧同步时间线已不再对应；视频分镜仍可安全复用。
-            if (opts.keepDerived !== true) {
-                window.psVoicesData = [];
-                window.psSyncData = null;
-                const voiceWorkbench = document.getElementById('psVoiceWorkbench');
-                if (voiceWorkbench) voiceWorkbench.innerHTML = '<div style="padding:14px;text-align:center;color:#f59e0b;font-size:13px;">文案已更新，请重新生成配音段后再执行音画同步。</div>';
-                if (typeof updateVoiceSegmentsCounter === 'function') updateVoiceSegmentsCounter();
+            const rows = window.psVoicesData || [];
+            const paragraphs = text.split(/\r?\n\s*\r?\n/).map(part => part.trim());
+            if (rows.length && paragraphs.length !== rows.length) {
+                Notification.warning('改写结果的段落数与现有分段不同，未覆盖。请保留空行分段后重试，或在 AI 语音合成区逐段修改。');
+                return false;
             }
-            if (typeof updateScriptCount === 'function') updateScriptCount();
-            if (typeof saveCommentaryWorkbenchState === 'function') saveCommentaryWorkbenchState();
-            if (opts.silent !== true) Notification.info((source || '文案') + '已更新，旧配音和同步结果已失效');
+            if (rows.length) {
+                rows.forEach((segment, i) => {
+                    if (segment.text === paragraphs[i]) return;
+                    segment.text = paragraphs[i];
+                    resetVoiceSegmentForRegeneration(segment);
+                });
+            } else {
+                window.psVoicesData = buildCommentaryVoiceSegments(text);
+            }
+            invalidateCommentarySync('文稿已更新，请重新同步。');
+            renderCommentaryVoiceState();
+            saveCommentaryWorkbenchState();
+            if (options?.silent !== true) Notification.info((source || '文案') + '已更新，修改段需重新配音');
             return true;
         }
 
@@ -9676,244 +9730,97 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                         pgText.textContent = '准备开始：等待上传视频并进行分析...';
                     }
 
-                    const targetSecRaw = window.commentaryTargetSeconds || window.sourceDurationSecondsCommentary || 0;
-                    const targetDurationSeconds = Math.max(0, parseInt(targetSecRaw || 0, 10)) || null;
-
-                    // 获取所有配置参数
-                    const activePrompt = getActivePromptTemplate();
-                    const config = normalizeBrandKeysInPayload({
-                        llm: getSelectedLlmRequestValue(),
-                        vision_model: selectedVisionModel,
-                        sceneAccuracy: document.getElementById('sceneAccuracy').value,
-                        emotionAnalysis: document.getElementById('emotionAnalysis').value,
-                        scriptStyle: document.getElementById('scriptStyle').value,
-                        emotionTone: document.getElementById('emotionTone').value,
-                        narrationMode: document.getElementById('narrationMode').value,
-                        hookType: document.getElementById('hookType') ? document.getElementById('hookType').value : 'auto',
-                        scriptStructure: document.getElementById('scriptStructure').value,
-                        targetAudience: document.getElementById('targetAudience').value,
-                        scriptLength: document.getElementById('scriptLength').value,
-                        creativityLevel: document.getElementById('creativityLevel').value,
-                        template: document.getElementById('template') ? document.getElementById('template').value : 'custom',
-                        custom_prompt: activePrompt.prompt_template,
-                        prompt_template_source: activePrompt.source,
-                        target_duration_seconds: targetDurationSeconds,
-                        narrationStyle: document.getElementById('cxNarrationStyle') ? document.getElementById('cxNarrationStyle').value : '',
-                        narrativeView: document.getElementById('cxNarrativeView') ? document.getElementById('cxNarrativeView').value : '',
-                        emotionDensity: document.getElementById('cxEmotionDensity') ? document.getElementById('cxEmotionDensity').value : ''
-                    });
-
-                    // 为当前视频生成签名，用于判定是否可以复用分析结果
-                    let currentSignature = '';
-                    if (videoFile) {
-                        currentSignature = [
-                            videoFile.name,
-                            videoFile.size,
-                            videoFile.lastModified || 0
-                        ].join('|');
-                    } else if (uploadedPath) {
-                        // 复用已有素材时，使用路径构造签名（无法获取文件大小/修改时间）
-                        currentSignature = ['PATH', uploadedPath].join('|');
-                    }
-                    let hasCachedVision = false;
+                    const visionOptions = getCommentaryVisionOptions();
+                    const request = buildCommentaryScriptRequest();
 
                     // 第一步：视频内容深度理解
                     Notification.info('🔍 第一步：正在进行视频内容深度理解...');
-                    Notification.info(`📊 场景识别精度：${config.sceneAccuracy} | 情感分析：${config.emotionAnalysis}`);
+                    Notification.info(`📊 场景识别精度：${visionOptions.scene_accuracy} | 情感分析：${visionOptions.emotion_analysis}`);
                     if (pgFill && pgText) {
-                        if (hasCachedVision) {
-                            pgFill.style.width = '60%';
-                            pgFill.textContent = '60%';
-                            pgText.textContent = '检测到该视频已完成画面分析，正在基于历史分析结果重新生成文稿...';
-                        } else {
-                            pgFill.style.width = '10%';
-                            pgFill.textContent = '10%';
-                            pgText.textContent = '正在准备上传视频素材...';
-                        }
+                        pgFill.style.width = '10%';
+                        pgFill.textContent = '10%';
+                        pgText.textContent = '正在准备上传视频素材...';
                     }
-                    if (hasCachedVision) {
-                        Notification.info('🧠 检测到该视频已完成分析，本次将复用现有分析结果以节省Token，仅重新生成解说文稿。');
-                    }
+                    let videoPath = uploadedPath;
+                    if (!videoPath) {
+                        const formData = new FormData();
+                        formData.append('video', videoFile);
+                        formData.append('scene', 'commentary');
+                        formData.append('config', JSON.stringify({ ...request.config, ...visionOptions, llm: request.llm_model }));
 
-                    let visionResults;
-                    if (!hasCachedVision) {
-                        // 步骤1: 上传视频并分析，或复用已有素材路径进行分析
-                        let videoPath = uploadedPath;
+                        const uploadResult = await fetch('/api/upload/video', { method: 'POST', body: formData });
+                        const uploadData = await uploadResult.json();
+                        if (uploadData.code !== 0) throw new Error('视频上传失败');
+                        videoPath = String(uploadData.data.path || '').replace(/\\/g, '/');
+                        window.uploadedVideoPath = videoPath;
 
-                        if (!videoPath) {
-                            // 没有已有路径时，走上传流程
-                            const formData = new FormData();
-                            formData.append('video', videoFile);
-                            // 标记业务场景为原创解说，后端会写入 uploads/commentary_videos
-                            formData.append('scene', 'commentary');
-                            formData.append('config', JSON.stringify(config));
-
-                            const uploadResult = await fetch('/api/upload/video', {
-                                method: 'POST',
-                                body: formData
-                            });
-
-                            const uploadData = await uploadResult.json();
-
-                            if (uploadData.code !== 0) {
-                                throw new Error('视频上传失败');
-                            }
-
-                            videoPath = String(uploadData.data.path || '').replace(/\\/g, '/');
-                            // 缓存上传后的路径，供后续处理流程复用
-                            window.uploadedVideoPath = videoPath;
-
-                            if (pgFill && pgText) {
-                                pgFill.style.width = '30%';
-                                pgFill.textContent = '30%';
-                                pgText.textContent = '视频上传完成，正在启动画面分析...';
-                            }
-
-                            Notification.success('✅ 视频上传成功，开始深度分析...');
-                        } else {
-                            // 已选择复用素材的场景，直接使用已有路径进行分析
-                            if (pgFill && pgText) {
-                                pgFill.style.width = '20%';
-                                pgFill.textContent = '20%';
-                                pgText.textContent = '已选择复用视频素材，正在启动画面分析...';
-                            }
-                            Notification.info('♻️ 已选择复用已有视频素材，本次将直接基于该视频进行分析');
-                        }
-
-                        const existsResponse = await fetch('/api/material/exists?path=' + encodeURIComponent(videoPath));
-                        const existsResult = await existsResponse.json();
-                        if (!existsResult || existsResult.code !== 0 || !existsResult.data || !existsResult.data.exists) {
-                            throw new Error('视频文件不存在，请重新上传或选择有效素材');
-                        }
-                        const segmentResult = await ensureSmartSegmentCompleted(videoPath);
-                        const shots = segmentResult && Array.isArray(segmentResult.shots) ? segmentResult.shots : [];
-                        if (!shots.length) throw new Error('智能分镜未生成有效镜头，禁止继续分析');
-                        currentSignature = `${currentSignature}|SHOTS:${segmentResult.task_id || segmentResult.video_path || videoPath}:${shots.length}`;
-                        hasCachedVision = !!(window.visionResults && window.commentaryAnalyzedSignature === currentSignature);
-
-                        // 第一步续：分析视频特征
-                        const analyzeResult = hasCachedVision ? {code: 0, data: window.visionResults} : await API.post('/api/commentary/analyze', {
-                            video_path: videoPath,
-                            scene_accuracy: config.sceneAccuracy,
-                            emotion_analysis: config.emotionAnalysis,
-                            vision_model: config.vision_model,
-                            shots: shots,
-                            precomputed_shots: shots,
-                            config: {
-                                vision_model: config.vision_model,
-                                scene_accuracy: config.sceneAccuracy,
-                                emotion_analysis: config.emotionAnalysis,
-                                precomputed_shots: shots
-                            }
-                        });
-
-                        if (analyzeResult.code !== 0) {
-                            throw new Error('视频分析失败');
-                        }
-
-                        // 兼容增强后端(data字段)与本地模拟(results字段)
-                        visionResults = analyzeResult.data || analyzeResult.results;
-                        if (!visionResults) {
-                            throw new Error('视频分析结果为空');
-                        }
-
-                        // 如果视觉分析结果中包含整体时长字段，则回填到前端用于精确计算 1/3 / 2/3 等目标时长
-                        try {
-                            const durFromVision = parseFloat(visionResults.duration || 0);
-                            if (!isNaN(durFromVision) && durFromVision > 0) {
-                                window.sourceDurationSecondsCommentary = Math.floor(durFromVision);
-                                updateCommentaryDurationUI();
-                            }
-                        } catch (e) {
-                            console.warn('从视觉分析结果回填时长失败:', e);
-                        }
-
-                        Notification.success(`✅ 视频内容理解完成！识别到${visionResults.scenes.length}个场景、${(visionResults.objects || []).length}个关键对象`);
                         if (pgFill && pgText) {
-                            pgFill.style.width = '60%';
-                            pgFill.textContent = '60%';
-                            pgText.textContent = '视频分析完成，正在生成解说文稿...';
+                            pgFill.style.width = '30%';
+                            pgFill.textContent = '30%';
+                            pgText.textContent = '视频上传完成，正在启动画面分析...';
                         }
+                        Notification.success('✅ 视频上传成功，开始深度分析...');
                     } else {
-                        // 直接复用缓存的分析结果
-                        visionResults = window.visionResults;
-                        if (!visionResults) {
-                            throw new Error('缓存的分析结果不存在，请重新分析');
+                        if (pgFill && pgText) {
+                            pgFill.style.width = '20%';
+                            pgFill.textContent = '20%';
+                            pgText.textContent = '已选择复用视频素材，正在启动画面分析...';
                         }
-                        Notification.success('✅ 已复用上次的视频内容分析结果');
+                        Notification.info('♻️ 已选择复用已有视频素材，本次将直接基于该视频进行分析');
+                    }
+
+                    const existsResponse = await fetch('/api/material/exists?path=' + encodeURIComponent(videoPath));
+                    const existsResult = await existsResponse.json();
+                    if (!existsResult || existsResult.code !== 0 || !existsResult.data || !existsResult.data.exists) {
+                        throw new Error('视频文件不存在，请重新上传或选择有效素材');
+                    }
+                    const segmentResult = await ensureSmartSegmentCompleted(videoPath);
+                    const shots = segmentResult && Array.isArray(segmentResult.shots) ? segmentResult.shots : [];
+                    if (!shots.length) throw new Error('智能分镜未生成有效镜头，禁止继续分析');
+                    const signature = getCommentaryVisionSignature(videoPath, videoFile, segmentResult, visionOptions);
+                    // 由后端根据实际视觉模型和分镜决定是否复用，不能仅凭页面上的渠道名跳过分析。
+                    const analyzeResult = await API.post('/api/commentary/analyze', {
+                        video_path: videoPath,
+                        ...visionOptions,
+                        shots,
+                        precomputed_shots: shots,
+                        config: { ...visionOptions, precomputed_shots: shots }
+                    });
+                    if (!analyzeResult || analyzeResult.code !== 0) throw new Error(analyzeResult?.msg || '视频分析失败');
+                    const visionResults = analyzeResult.data || analyzeResult.results;
+                    if (!visionResults) throw new Error('视频分析结果为空');
+
+                    // 用分析回填的源时长校准目标时长。
+                    const durFromVision = parseFloat(visionResults.duration);
+                    if (durFromVision > 0 && window.uploadedVideoPath === videoPath) {
+                        window.sourceDurationSecondsCommentary = Math.floor(durFromVision);
+                        updateCommentaryDurationUI();
+                        request.config.target_duration_seconds = getCommentaryScriptTargetDuration();
+                    }
+                    if (pgFill && pgText) {
+                        pgFill.style.width = '60%';
+                        pgFill.textContent = '60%';
+                        pgText.textContent = '视频分析完成，正在生成解说文稿...';
                     }
 
                     // 第二步：智能文案生成
-                    Notification.info(`✍️ 第二步：正在生成${config.scriptStyle}风格的原创文案...`);
-                    Notification.info(`💫 情感基调：${config.emotionTone} | 文案结构：${config.scriptStructure}`);
+                    request.vision_results = visionResults;
+                    Notification.info(`✍️ 第二步：正在生成${request.config.style}风格的原创文案...`);
+                    Notification.info(`💫 情感基调：${request.config.emotion_tone} | 文案结构：${request.config.structure}`);
+                    const result = await requestCommentaryScript(request);
+                    if (getCurrentCommentaryVisionSignature() !== signature) {
+                        throw new Error('源视频、分镜或分析设置已切换，未应用本次生成的文稿。');
+                    }
+                    applyGeneratedCommentaryScript(scriptEl, result, request);
+                    window.visionResults = visionResults;
+                    window.commentaryAnalyzedSignature = signature;
 
-                    const scriptResult = await API.post('/api/commentary/generate-script', {
-                        vision_results: visionResults,
-                        llm_model: config.llm,
-                        config: {
-                            style: config.scriptStyle,
-                            scriptStyle: config.scriptStyle,
-                            emotion_tone: config.emotionTone,
-                            structure: config.scriptStructure,
-                            target_audience: config.targetAudience,
-                            length: config.scriptLength,
-                            creativity: config.creativityLevel,
-                            narration_mode: config.narrationMode,
-                            narrationMode: config.narrationMode,
-                            hookType: config.hookType || 'auto',
-                            template: config.template,
-                            custom_prompt: config.custom_prompt,
-                            prompt_template_source: config.prompt_template_source,
-                            target_duration_seconds: targetDurationSeconds,
-                            narrationStyle: config.narrationStyle || '',
-                            narrativeView: config.narrativeView || '',
-                            emotionDensity: config.emotionDensity || ''
-                        }
-                    });
-
-                    if (scriptResult.code === 0) {
-                        // 显示生成的文案
-                        const script = scriptResult.data;
-                        const parts = [];
-                        if (script.opening) parts.push(script.opening);
-                        (script.segments || []).forEach((seg) => {
-                            if (seg && seg.text) parts.push(seg.text);
-                        });
-                        if (script.closing) parts.push(script.closing);
-
-                        const scriptText = parts.join('\n\n');
-                        document.getElementById('script').value = scriptText;
-                        // 同步到「按段生成配音」工作台文本区
-                        const psScriptEl = document.getElementById('psScript');
-                        if (psScriptEl) {
-                            // 有结构就按换行拆开输出，否则一句一行
-                            if (/\n\n/.test(scriptText)) psScriptEl.value = scriptText;
-                            else psScriptEl.value = scriptText.replace(/([。！？!?;；])\s*/g, '$1\n').replace(/\n+/g, '\n').trim();
-                            updateVoiceSegmentsCounter && updateVoiceSegmentsCounter();
-                        }
-                        updateScriptCount();
-
-                        // 保存分析结果供后续使用
-                        window.visionResults = visionResults;
-                        window.commentaryAnalyzedSignature = currentSignature;
-                        window.generatedScript = script;
-
-                        Notification.success(`✅ 第二步完成！原创解说文稿已生成（${scriptText.length}字，100%原创）`);
-                        Notification.info('💡 提示：解说文稿已就绪，接下来请在下方“AI语音合成”区域选择音色并生成配音。');
-                        if (pgFill && pgText) {
-                            pgFill.style.width = '100%';
-                            pgFill.textContent = '100%';
-                            pgText.textContent = '文稿生成完成，您可以在上方查看并编辑解说内容。';
-                        }
-                    } else {
-                        const friendlyMsg = simplifyBackendError(scriptResult.msg, '生成解说文稿失败，请稍后重试或调整参数后再次尝试。');
-                        Notification.error(friendlyMsg);
-                        if (pgFill && pgText) {
-                            pgFill.style.width = '100%';
-                            pgFill.textContent = '失败';
-                            pgFill.style.background = 'linear-gradient(135deg, #f97373 0%, #ef4444 100%)';
-                            pgText.textContent = '生成解说文稿失败，请稍后重试或检查参数配置。';
-                        }
+                    Notification.success(`✅ 第二步完成！解说文稿已生成（${result.text.length}字）`);
+                    Notification.info('💡 提示：解说文稿已就绪，接下来请在下方“AI语音合成”区域选择音色并生成配音。');
+                    if (pgFill && pgText) {
+                        pgFill.style.width = '100%';
+                        pgFill.textContent = '100%';
+                        pgText.textContent = '文稿生成完成，您可以在上方查看并编辑解说内容。';
                     }
                 } catch (error) {
                     console.error('生成文稿失败:', error);
@@ -10152,6 +10059,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     updateProgress(20, '开始AI处理...');
 
                     const requestConfig = {
+                        strict_timeline: true,
                             voice: voice,
                             tts_engine: selectedTTSEngine || 'edge-tts',
                             auto_subtitle: autoSubtitle,
@@ -10202,24 +10110,37 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                             // 将当前选中的LLM一并传给后端，便于按项目级别使用指定模型
                             llm: getSelectedLlmRequestValue()
                     };
+                    const processProjectId = currentProjectId;
+                    const processGeneration = window.psSyncGeneration;
+                    const processInputKey = commentarySyncInputKey();
+                    const isCurrent = () => window.currentProjectId === processProjectId &&
+                        window.psSyncGeneration === processGeneration && commentarySyncInputKey() === processInputKey;
                     const processResult = await API.post('/api/commentary/process', {
-                        project_id: currentProjectId,
+                        project_id: processProjectId,
                         video_path: videoPath,
                         config: requestConfig
                     });
+                    if (!isCurrent()) return;
 
                     if (processResult.code === 0 && processResult.data) {
-                        currentTaskId = processResult.data.task_id;
-                        window.currentTaskId = currentTaskId;
+                        const processData = processResult.data;
+                        const taskId = processData.task_id;
+                        currentTaskId = window.currentTaskId = taskId;
+                        polledCommentaryTaskId = taskId;
+                        if (processData.output_url || processData.output_path || processData.result?.output_url || processData.result?.output_path) {
+                            await finishCommentaryProcess(processProjectId, processData, isCurrent);
+                            return;
+                        }
+                        if (!taskId) throw new Error('处理任务未返回输出路径或任务编号');
                         // Persist the durable task input immediately. A manually created
                         // checkpoint must be able to restart the exact commentary request.
                         fetch('/api/advanced/checkpoint/create', {
                             method: 'POST', headers: { 'Content-Type': 'application/json' },
-                            body: JSON.stringify({ task_id: currentTaskId, project_id: currentProjectId, task_type: 'commentary' })
+                            body: JSON.stringify({ task_id: taskId, project_id: processProjectId, task_type: 'commentary' })
                         }).then(async (response) => {
                             const result = await response.json();
                             if (!response.ok || !result || result.code !== 0) throw new Error((result && result.msg) || '初始化检查点失败');
-                            return fetch('/api/advanced/checkpoint/' + encodeURIComponent(currentTaskId) + '/update', {
+                            return fetch('/api/advanced/checkpoint/' + encodeURIComponent(taskId) + '/update', {
                                 method: 'POST', headers: { 'Content-Type': 'application/json' },
                                 body: JSON.stringify({
                                     stage: 'upload', status: 'running',
@@ -10230,18 +10151,8 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                         }).catch((checkpointError) => {
                             console.warn('初始化原创解说检查点失败:', checkpointError);
                         });
-                        currentOutputPath = processResult.data.output_url || processResult.data.output_path || (processResult.data.result && (processResult.data.result.output_url || processResult.data.result.output_path)) || null;
-
-                        if (currentOutputPath) {
-                            Notification.success('处理完成！');
-                            updateProgress(100, '处理完成！');
-                            showResult(currentOutputPath);
-                        } else if (currentTaskId) {
-                            Notification.success('处理已开始，正在等待后台成片');
-                            watchCommentaryProcessTask(currentTaskId);
-                        } else {
-                            throw new Error('处理任务未返回输出路径或任务编号');
-                        }
+                        Notification.success('处理已开始，正在等待后台成片');
+                        watchCommentaryProcessTask(taskId, processProjectId, isCurrent);
                     } else {
                         throw new Error('处理失败: ' + processResult.msg);
                     }
@@ -10276,27 +10187,37 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             }
         }
 
-        function watchCommentaryProcessTask(taskId) {
+        async function finishCommentaryProcess(projectId, data, isCurrent) {
+            if (!isCurrent()) return;
+            const output = data.output_url || data.output_path || data.result?.output_url || data.result?.output_path;
+            if (!output) throw new Error('任务已完成但未返回成片路径');
+            const syncId = data.puppet_sync?.sync_id || data.result?.puppet_sync?.sync_id || data.sync_id;
+            const restored = await restoreCommentaryProject(projectId, { isCurrent, syncId, processOutput: output });
+            if (!restored && !isCurrent()) return;
+            if (!restored) {
+                invalidateCommentarySync('未能加载最终工作台，请重新打开项目后再导出。');
+                showResult(output);
+                Notification.warning('成片已生成，但未能加载最终工作台，请重新打开项目后再导出。');
+            }
+            updateProgress(100, '处理完成！');
+            Notification.success('处理完成！');
+        }
+
+        function watchCommentaryProcessTask(taskId, projectId, isCurrent) {
             const poll = async () => {
+                if (!isCurrent()) return;
                 try {
                     const response = await fetch(`/api/tasks/${encodeURIComponent(taskId)}`);
                     const body = await response.json();
+                    if (!isCurrent()) return;
                     const task = body && body.data;
                     if (!response.ok || !task) throw new Error((body && body.msg) || '无法读取处理任务状态');
                     const status = String(task.status || 'running').toLowerCase();
                     const progress = Math.max(0, Math.min(100, Number(task.progress) || 0));
                     const message = task.message || getProgressMessage(progress);
                     if (status === 'completed') {
-                        let output = '';
-                        try {
-                            const outputData = typeof task.output_data === 'string' ? JSON.parse(task.output_data || '{}') : (task.output_data || {});
-                            output = outputData.output_url || outputData.output_path || (outputData.result && (outputData.result.output_url || outputData.result.output_path)) || '';
-                        } catch (_) {}
-                        if (!output) throw new Error('任务已完成但未返回成片路径');
-                        currentOutputPath = output;
-                        updateProgress(100, '处理完成！');
-                        Notification.success('处理完成！');
-                        showResult(output);
+                        const outputData = typeof task.output_data === 'string' ? JSON.parse(task.output_data || '{}') : (task.output_data || {});
+                        await finishCommentaryProcess(projectId, outputData, isCurrent);
                         return;
                     }
                     if (status === 'failed' || status === 'cancelled') {
@@ -10308,12 +10229,13 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     updateProgress(Math.min(95, progress || 20), message);
                     window.setTimeout(poll, 1200);
                 } catch (error) {
+                    if (!isCurrent()) return;
                     const message = simplifyBackendError(error && error.message, '无法读取后台处理状态。');
                     updateProgress(0, `处理失败：${message}`);
                     Notification.error(message);
                 }
             };
-            poll();
+            return poll();
         }
 
         // 更新进度
@@ -10433,13 +10355,13 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
 
         // 监听WebSocket事件
         socketManager.on('task_progress', (data) => {
-            if (data.task_id === currentTaskId) {
+            if (data.task_id === currentTaskId && data.task_id !== polledCommentaryTaskId) {
                 updateProgress(data.progress, data.message);
             }
         });
 
         socketManager.on('task_status', (data) => {
-            if (data.task_id === currentTaskId && data.status === 'completed') {
+            if (data.task_id === currentTaskId && data.task_id !== polledCommentaryTaskId && data.status === 'completed') {
                 showResult();
                 Notification.success('处理完成！');
             }
@@ -11351,7 +11273,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             return psSmartSegment(document.getElementById('psSmartSegmentStartBtn'), videoPath);
         }
 
-        function _renderSegmentCompleted(shots, resultEl, btn) {
+        function _renderSegmentCompleted(shots, resultEl, btn, save = true) {
             shots = shots || [];
             let _html = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px;padding:8px 10px;border-radius:10px;background:rgba(16,185,129,.1);border:1px solid rgba(16,185,129,.3);">
     <div style="color:#10b981;font-weight:800;">✅ 分割完成：共 ${shots.length} 个镜头</div>
@@ -11362,12 +11284,13 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             if (shots.length) {
                 _html += '<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(152px,1fr));gap:10px;">';
                 const sample = shots.length <= 40 ? shots : shots.filter((_,i)=>i===0||i===shots.length-1||i%Math.ceil(shots.length/40)===0).slice(0,60);
-                sample.forEach((s, i) => {
+                sample.forEach(s => {
+                    const i = shots.indexOf(s);
                     const start = Number(s.start || s.start_time || 0);
                     const dur = Number(s.duration || (s.end!=null? (s.end-s.start) : 0));
                     const fmt = function(t){t=Math.max(0,+t||0);const h=Math.floor(t/3600);const m=Math.floor((t%3600)/60);const sec=Math.floor(t%60);return (h?(h+':'):'')+String(m).padStart(2,'0')+':'+String(sec).padStart(2,'0');};
                     const key = (s.is_key_frame || s.keyframe || s.thumbnail || s.score > 0.6) ? '<span style="position:absolute;top:6px;left:6px;background:#ef4444;color:white;font-size:10px;padding:1px 7px;border-radius:999px;font-weight:700;">K 关键帧</span>' : '';
-                    _html += `<div class="jj-quality-card" style="flex-direction:column;padding:8px;gap:6px;">
+                    _html += `<div id="psShotPreview${i}" class="jj-quality-card" style="flex-direction:column;padding:8px;gap:6px;">
             <div style="aspect-ratio:16/9;border-radius:8px;background:linear-gradient(135deg,#0f172a 0%, #1e293b 100%);position:relative;overflow:hidden;display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:11px;">
                 ${key}
                 <div style="font-weight:700;color:#e2e8f0;">#${i+1}</div>
@@ -11384,7 +11307,10 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             }
             if (resultEl) resultEl.innerHTML = _html;
             if (btn) { btn.disabled = false; btn.innerHTML = '✅ 已完成 · 点击重新分割'; }
-            if (window.currentProjectId) saveCommentaryWorkbenchState();
+            if (save) {
+                if (window.psVoicesData?.length) renderCommentaryVoiceState({ updateText: false });
+                if (window.currentProjectId) saveCommentaryWorkbenchState();
+            }
         }
 
         function normalizeCommentaryPitch(value) {
@@ -11396,7 +11322,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
         }
 
         function isReadyVoiceSegment(segment) {
-            return !!(segment && segment.status !== 'failed' && (segment.audio_path || segment.audio_url));
+            return !!(segment && !segment.need_regenerate && segment.status !== 'failed' && (segment.audio_path || segment.audio_url || segment.voice_path));
         }
 
         function escapeVoiceHtml(value) {
@@ -11410,16 +11336,37 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             return (body && (body.msg || body.error)) || (error && error.message) || '请求失败';
         }
 
+        function applyCommentaryVoiceResponses(targets, responses) {
+            let changed = false;
+            for (const response of responses) {
+                const target = targets.get(String(response.id));
+                if (!target) continue;
+                const { segment, revision } = target;
+                if (!window.psVoicesData?.includes(segment) || segment.revision !== revision) continue;
+                const ready = isReadyVoiceSegment(response);
+                if (!ready && isReadyVoiceSegment(segment)) continue;
+                Object.assign(segment, response, commentaryVoiceInput(segment), {
+                    revision: Number(revision || 0) + 1,
+                    locked: segment.locked,
+                    need_regenerate: !ready
+                });
+                changed = true;
+            }
+            if (changed) {
+                invalidateCommentarySync('配音已更新，请重新同步。');
+                renderCommentaryVoiceState();
+            }
+        }
         async function psGenerateVoices(btn) {
-            const scriptEl = document.getElementById('psScript');
-            const script = scriptEl ? scriptEl.value : (document.getElementById('script') ? document.getElementById('script').value : '');
-            if (!script.trim()) { Notification.warning('请先填入解说文稿'); return; }
+            if (!window.psVoicesData?.length && !refreshVoiceWorkbenchSegments()) return;
+            const targets = new Map(window.psVoicesData.filter(s => !s.locked && s.text.trim())
+                .map(s => [String(s.id), { segment: s, revision: s.revision, input: commentaryVoiceInput(s) }]));
+            if (!targets.size) { Notification.warning('没有可配音的未锁定非空段落'); return; }
             const previousButtonText = btn ? btn.innerHTML : '';
             if (btn) { btn.disabled = true; btn.innerHTML = '⏳ 正在生成配音段...'; }
             let selectedVoice = selectedCommentaryVoice || 'zh-CN-XiaoxiaoNeural';
             let selectedEngine = selectedTTSEngine || window.selectedTTSEngine || 'edge-tts';
             let voice_config;
-            const wbEl = document.getElementById('psVoiceWorkbench');
             const bannerEl = document.getElementById('psVoiceStatusBanner');
             if (bannerEl) {
                 bannerEl.style.display = 'block';
@@ -11446,7 +11393,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     fallback_policy: (document.getElementById('psFallbackPolicy') || {}).value || 'auto_fallback'
                 };
                 const res = await API.post('/api/commentary/generate-voices', {
-                    script: script,
+                    segments: Array.from(targets.values(), target => target.input),
                     voice: selectedVoice,
                     tts_engine: selectedEngine,
                     voice_config: voice_config,
@@ -11460,14 +11407,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     const failedCount = Number(res.data.failed_count || Math.max(0, totalCount - readySegments.length));
                     const fallbackCount = Number(res.data.fallback_count || readySegments.filter(s => s.fallback_used).length);
                     const totalDuration = Number(res.data.total_duration_seconds || 0) || readySegments.reduce((a, s) => a + Number(s.duration || s.duration_seconds || 0), 0);
-                    window.psVoicesData = responseSegments.map((s, i) => ({
-                        ...s, id: s.id || `seg_${Date.now()}_${i}`, index: s.index ?? (i + 1),
-                        engine: s.engine || selectedEngine, voice: s.voice || selectedVoice,
-                        rate: s.rate || voice_config.rate, volume: s.volume || voice_config.volume,
-                        pitch: s.pitch || voice_config.pitch, locked: false
-                    }));
-                    if (wbEl) wbEl.innerHTML = renderVoiceWorkbenchCards(window.psVoicesData);
-                    updateVoiceSegmentsCounter();
+                    applyCommentaryVoiceResponses(targets, responseSegments);
                     if (readySegments.length === 0) {
                         const details = responseSegments.map(s => s.error || s.reason).filter(Boolean).slice(0, 3).join('；');
                         if (bannerEl) {
@@ -11507,23 +11447,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 const responseData = e && (e.response && e.response.data || e.data);
                 const responseSegments = responseData && responseData.data && (Array.isArray(responseData.data.segments) ? responseData.data.segments : responseData.data.voices);
                 if (Array.isArray(responseSegments)) {
-                    const previousById = new Map((window.psVoicesData || []).map(item => [String(item.id), item]));
-                    window.psVoicesData = responseSegments.map((s, i) => {
-                        const previous = previousById.get(String(s.id));
-                        return {
-                            ...s,
-                            id: s.id || `seg_${Date.now()}_${i}`,
-                            index: s.index ?? (i + 1),
-                            engine: s.engine || selectedEngine,
-                            voice: s.voice || selectedVoice,
-                            rate: s.rate || voice_config.rate,
-                            volume: s.volume || voice_config.volume,
-                            pitch: s.pitch || voice_config.pitch,
-                            locked: previous ? !!previous.locked : false
-                        };
-                    });
-                    if (wbEl) wbEl.innerHTML = renderVoiceWorkbenchCards(window.psVoicesData);
-                    updateVoiceSegmentsCounter();
+                    applyCommentaryVoiceResponses(targets, responseSegments);
                     const details = responseSegments.map(s => s.reason || s.error).filter(Boolean).slice(0, 3).join('；');
                     if (bannerEl) {
                         bannerEl.style.display = 'block';
@@ -11585,8 +11509,8 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             segment.audio_url = null;
             segment.duration = 0;
             segment.duration_seconds = 0;
-            delete segment.start_time;
-            delete segment.end_time;
+            segment.voice_path = null;
+            segment.revision = Number(segment.revision || 0) + 1;
             delete segment.reason;
             delete segment.error;
         }
@@ -11657,6 +11581,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                             style="width:100%;padding:7px 9px;border:1px solid #d1d5db;border-radius:8px;font-size:12.5px;line-height:1.6;resize:vertical;background:#fafafa;outline:none;"
                             onfocus="this.style.background='#fff';this.style.borderColor='#6366f1';"
                             onblur="this.style.background='#fafafa';this.style.borderColor='#d1d5db';">${escapeVoiceHtml(s.text || '')}</textarea>
+                        ${renderCommentaryBinding(s, i)}
                     </div>
                     <!-- 单段配音按钮 -->
                     <div data-col="配音操作" style="display:flex;flex-direction:column;gap:4px;">
@@ -11696,74 +11621,156 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
         function updateVoiceSegmentsCounter() {
             const cnt = (window.psVoicesData || []).length;
             const txt = (document.getElementById('psScript') || {}).value || '';
-            const estSeg = txt.trim() ? Math.max(1, txt.split(/[\n\r。！？!?;；]+/).filter(x=>x&&x.trim()).length) : 0;
+            const estSeg = cnt || txt.split(/\r?\n/).filter(line => line.trim()).length;
             const box = document.getElementById('psVoiceSegmentsCount');
             if (box) box.textContent = `已生成 ${cnt} 段 ｜ 文稿预估 ${estSeg} 段 ｜ 总时长 ${((window.psVoicesData||[]).reduce((a,b)=>a+Number(b.duration||b.duration_seconds||0),0)).toFixed(1)} 秒`;
         }
         function updateVoiceSegmentCountFromScript() { updateVoiceSegmentsCounter(); }
-        function cleanNarrationSegmentsForVoice(text) {
-            const source = String(text || '').replace(/\r\n/g, '\n').replace(/\u3000/g, ' ').replace(/\.{3,}|…{2,}/g, '。');
-            const rawParts = source.split(/(?<=[。！？!?；;])\s*|\n+/).map(x => x.trim()).filter(Boolean);
-            const cleaned = [];
-            let dropped = 0;
-            const terminal = /[。！？!?；;]$/;
-            const incompleteTail = /[，、：:（(《“"']$/;
-            for (const part of rawParts) {
-                const s = part.replace(/\s+/g, ' ').trim();
-                if (!s) continue;
-                if ((/[.。…]$/.test(s) && s.length < 6) || /^[-–—\s]+$/.test(s)) { dropped += 1; continue; }
-                if (cleaned.length && (s.length < 10 || incompleteTail.test(cleaned[cleaned.length - 1]) || !terminal.test(cleaned[cleaned.length - 1]))) {
-                    cleaned[cleaned.length - 1] = `${cleaned[cleaned.length - 1]}${s}`;
-                } else {
-                    cleaned.push(s);
-                }
+        function commentaryVoiceInput(segment) {
+            const { id, text, scene_id, start_time, end_time, source_video } = segment;
+            return { id, text, scene_id, start_time, end_time, source_video };
+        }
+        function clearCommentaryBinding(segment) {
+            Object.assign(segment, { scene_id: null, start_time: null, end_time: null, source_video: null });
+        }
+        function isCommentarySegmentBound(segment, videoPath) {
+            return !!videoPath && segment.source_video === videoPath && String(segment.scene_id ?? '').trim() !== '' &&
+                Number.isFinite(segment.start_time) && Number.isFinite(segment.end_time) &&
+                segment.start_time >= 0 && segment.end_time > segment.start_time;
+        }
+        function buildCommentaryVoiceSegments(script, videoPath) {
+            const rows = typeof script === 'string'
+                ? script.split(/\r?\n/).filter(text => text.trim()).map(text => ({ text }))
+                : [{ text: script.opening }, ...script.segments, { text: script.closing }].filter(row => row.text?.trim());
+            const ids = new Set();
+            return rows.map((row, i) => {
+                let id = String(row.id ?? '').trim();
+                while (!id || ids.has(id)) id = `seg_${Date.now()}_${i}_${Math.random().toString(36).slice(2)}`;
+                ids.add(id);
+                const segment = { ...commentaryVoiceInput(row), id, text: row.text.trim(), status: 'pending' };
+                segment.source_video = row.source_video || (row.scene_id != null ? videoPath : null);
+                if (!isCommentarySegmentBound(segment, videoPath)) clearCommentaryBinding(segment);
+                return segment;
+            });
+        }
+        function commentaryBindingShots() {
+            return window.psSegmentData?.shots || window.commentaryShotsData || [];
+        }
+        function commentaryShotBinding(shot) {
+            if (!shot) return null;
+            const start = shot.start_time ?? shot.start;
+            return {
+                scene_id: shot.scene_id ?? shot.id ?? shot.shot_id,
+                start_time: start, end_time: shot.end_time ?? shot.end ?? (start + Number(shot.duration)),
+                source_video: window.uploadedVideoPath
+            };
+        }
+        function renderCommentaryBinding(segment, index) {
+            const videoPath = window.uploadedVideoPath;
+            const bound = isCommentarySegmentBound(segment, videoPath);
+            const options = commentaryBindingShots().map((shot, i) => {
+                const binding = commentaryShotBinding(shot, i);
+                if (!binding || !isCommentarySegmentBound(binding, videoPath)) return '';
+                return `<option value="${i}">镜头 ${i + 1} · ${binding.start_time.toFixed(2)}–${binding.end_time.toFixed(2)} 秒</option>`;
+            }).join('');
+            const label = bound ? `已绑定 · ${segment.start_time.toFixed(2)}–${segment.end_time.toFixed(2)} 秒` : '未绑定画面';
+            return `<small>${label}</small>${options ? `<div>
+                <select id="psBindingShot${index}" aria-label="为第 ${index + 1} 段选择镜头"><option value="">请选择镜头</option>${options}</select>
+                <button type="button" class="btn btn-secondary" onclick="previewCommentaryBinding(${index})">定位镜头</button>
+                <button type="button" class="btn btn-secondary" onclick="confirmCommentaryBinding(${index})">确认绑定</button>
+            </div>` : '<small> · 请先执行智能分割</small>'}`;
+        }
+        function selectedCommentaryBinding(index) {
+            const value = document.getElementById(`psBindingShot${index}`)?.value;
+            if (value == null || value === '') { Notification.warning('请先为本段选择镜头'); return null; }
+            const shotIndex = Number(value);
+            const binding = commentaryShotBinding(commentaryBindingShots()[shotIndex], shotIndex);
+            return binding && isCommentarySegmentBound(binding, window.uploadedVideoPath) ? { binding, shotIndex } : null;
+        }
+        function previewCommentaryBinding(index) {
+            const selection = selectedCommentaryBinding(index);
+            if (!selection) return;
+            const { binding, shotIndex } = selection;
+            const preview = document.getElementById(`psShotPreview${shotIndex}`) || document.getElementById('psSegmentResult');
+            if (preview) preview.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            Notification.info(`镜头 ${shotIndex + 1}：原片 ${binding.start_time.toFixed(2)}–${binding.end_time.toFixed(2)} 秒；确认后请点击该段「确认绑定」。`);
+        }
+        function confirmCommentaryBinding(index) {
+            const segment = window.psVoicesData?.[index];
+            const selection = selectedCommentaryBinding(index);
+            if (!segment || !selection) return;
+            Object.assign(segment, selection.binding);
+            invalidateCommentarySync('画面绑定已更新，请重新同步。');
+            renderCommentaryVoiceState();
+            saveCommentaryWorkbenchState();
+        }
+        function renderCommentaryVoiceState({ updateText = true } = {}) {
+            const rows = window.psVoicesData || [];
+            const text = rows.map(row => row.text).join('\n\n');
+            for (const id of ['script', 'psScript']) {
+                const field = document.getElementById(id);
+                if (!field) continue;
+                field.readOnly = !!rows.length;
+                field.title = rows.length ? '请到 AI 语音合成区逐段编辑，保留画面绑定' : '';
+                if (updateText) field.value = text;
             }
-            for (let i = cleaned.length - 1; i > 0; i -= 1) {
-                if (cleaned[i].length < 10 || incompleteTail.test(cleaned[i - 1]) || !terminal.test(cleaned[i - 1])) {
-                    cleaned[i - 1] = `${cleaned[i - 1]}${cleaned[i]}`;
-                    cleaned.splice(i, 1);
-                }
-            }
-            return {segments: cleaned, dropped};
+            const wb = document.getElementById('psVoiceWorkbench');
+            if (wb) wb.innerHTML = renderVoiceWorkbenchCards(rows);
+            updateVoiceSegmentsCounter();
+            updateScriptCount();
         }
         function syncScriptToVoiceWorkbench() {
-            const src = document.getElementById('script') || document.querySelector('textarea[id=finalScript]');
-            const dst = document.getElementById('psScript');
-            if (!dst) return;
-            if (src && src.value) { dst.value = src.value; updateVoiceSegmentsCounter(); Notification.success('✅ 已同步解说文稿到配音编辑区'); }
-            else Notification.warning('请先生成解说文稿');
+            refreshVoiceWorkbenchSegments();
         }
         function refreshVoiceWorkbenchSegments() {
-            const dst = document.getElementById('psScript');
-            if (!dst || !dst.value.trim()) { Notification.warning('请先填入解说文稿'); return; }
-            // 按句子切分：遇到 。！？!?. ;； 以及换行，句子结尾标点合并下一个非空行
-            const txt = dst.value.replace(/\r\n/g,'\n').replace(/\u3000/g,' ');
-            const rawParts = txt.split(/(?<=[。！？!?;；])\s*|\n+/).filter(x => x && x.trim());
-            // 合并过短的
-            const merged = [];
-            for (const p of rawParts) {
-                const trimmed = p.trim();
-                if (!trimmed) continue;
-                if (merged.length && merged[merged.length-1].length + trimmed.length < 22 && !/[。！？!?;；]$/.test(merged[merged.length-1])) {
-                    merged[merged.length-1] += trimmed;
-                } else merged.push(trimmed);
+            if (window.psVoicesData?.length) {
+                Notification.info('已保留现有分段，请在下方逐段编辑或确认绑定。');
+                return true;
             }
-            dst.value = merged.join('\n');
-            updateVoiceSegmentsCounter();
-            Notification.success(`🔪 已按句切分为 ${merged.length} 段（保留独立换行）`);
+            const text = document.getElementById('psScript')?.value || document.getElementById('script')?.value || '';
+            if (!text.trim()) { Notification.warning('请先填入解说文稿'); return false; }
+            window.psVoicesData = buildCommentaryVoiceSegments(text);
+            invalidateCommentarySync('已建立配音段，请为各段确认画面来源后同步。');
+            renderCommentaryVoiceState();
+            saveCommentaryWorkbenchState();
+            return true;
         }
         function onVoiceSegmentTextChange(id, i, input) {
             const segmentIndex = Number.isInteger(i) ? i : Number(id);
             if (!window.psVoicesData || !window.psVoicesData[segmentIndex]) return;
             const t = input || document.querySelector(`[data-voice-segment-index="${segmentIndex}"]`);
-            window.psVoicesData[segmentIndex].text = t ? t.value : window.psVoicesData[segmentIndex].text;
-            window.psVoicesData[segmentIndex].need_regenerate = true;
+            const segment = window.psVoicesData[segmentIndex];
+            if (!t || segment.text === t.value) return;
+            segment.text = t.value;
+            resetVoiceSegmentForRegeneration(segment);
+            invalidateCommentarySync('文稿已修改，请重录修改段并重新同步。');
+            const text = window.psVoicesData.map(row => row.text).join('\n\n');
+            for (const fieldId of ['script', 'psScript']) {
+                const field = document.getElementById(fieldId);
+                if (field) field.value = text;
+            }
+            const row = t.closest('.voice-seg-row');
+            if (row) {
+                row.querySelector('[data-col="状态"]').textContent = '待重录';
+                row.querySelector('[data-col="试听/下载/批量"]').textContent = '文稿已更新，请重新配音。';
+            }
+            updateScriptCount();
+        }
+        document.addEventListener('input', function (event) {
+            const input = event.target;
+            if (input && input.matches('textarea[data-voice-segment-index]')) {
+                onVoiceSegmentTextChange(null, Number(input.dataset.voiceSegmentIndex), input);
+            }
+        });
+        function updateCommentarySegmentsAfterEdit() {
+            invalidateCommentarySync('分段已调整，请重新同步。');
+            renderCommentaryVoiceState();
             saveCommentaryWorkbenchState();
         }
         document.addEventListener('change', function (event) {
             const input = event.target;
             if (input && input.matches('textarea[data-voice-segment-index]')) {
-                onVoiceSegmentTextChange(null, Number(input.dataset.voiceSegmentIndex), input);
+                saveCommentaryWorkbenchState();
             }
         });
         function moveVoiceSegment(i, direction) {
@@ -11771,20 +11778,16 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             const j = i + direction;
             if (j < 0 || j >= arr.length) return;
             [arr[i], arr[j]] = [arr[j], arr[i]];
-            const wb = document.getElementById('psVoiceWorkbench');
-            if (wb) wb.innerHTML = renderVoiceWorkbenchCards(arr);
-            saveCommentaryWorkbenchState();
+            updateCommentarySegmentsAfterEdit();
         }
         function mergeVoiceSegmentWithNext(i) {
             const arr = window.psVoicesData || [];
             if (i >= arr.length - 1) return;
             arr[i].text = (arr[i].text||'').trimEnd() + ' ' + (arr[i+1].text||'').trimStart();
             resetVoiceSegmentForRegeneration(arr[i]);
+            clearCommentaryBinding(arr[i]);
             arr.splice(i+1, 1);
-            const wb = document.getElementById('psVoiceWorkbench');
-            if (wb) wb.innerHTML = renderVoiceWorkbenchCards(arr);
-            updateVoiceSegmentsCounter();
-            saveCommentaryWorkbenchState();
+            updateCommentarySegmentsAfterEdit();
         }
         function splitVoiceSegmentAtCursor(i) {
             const arr = window.psVoicesData || [];
@@ -11799,15 +11802,16 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             resetVoiceSegmentForRegeneration(s);
             const ns = { ...s, id: `seg_split_${Date.now()}`, text: b };
             resetVoiceSegmentForRegeneration(ns);
+            clearCommentaryBinding(s);
+            clearCommentaryBinding(ns);
             arr.splice(i+1, 0, ns);
-            const wb = document.getElementById('psVoiceWorkbench');
-            if (wb) wb.innerHTML = renderVoiceWorkbenchCards(arr);
-            updateVoiceSegmentsCounter();
-            saveCommentaryWorkbenchState();
+            updateCommentarySegmentsAfterEdit();
         }
         async function regenerateSingleVoice(i) {
             const arr = window.psVoicesData || [];
             const s = arr[i]; if (!s) return;
+            if (!s.text.trim()) { Notification.warning('请先填写本段解说词'); return; }
+            const targets = new Map([[String(s.id), { segment: s, revision: s.revision }]]);
             const selectedEngine = selectedTTSEngine || 'edge-tts';
             const selectedVoice = selectedCommentaryVoice || 'zh-CN-XiaoxiaoNeural';
             const voice_config = {
@@ -11828,10 +11832,8 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     project_id: window.currentProjectId || ''
                 });
                 if (res && res.code === 0 && res.segment && res.segment.status === 'ready' && (res.segment.audio_path || res.segment.audio_url)) {
-                    Object.assign(s, res.segment, { need_regenerate: false });
-                    const wb = document.getElementById('psVoiceWorkbench');
-                    if (wb) wb.innerHTML = renderVoiceWorkbenchCards(arr);
-                    updateVoiceSegmentsCounter(); saveCommentaryWorkbenchState();
+                    applyCommentaryVoiceResponses(targets, [res.segment]);
+                    saveCommentaryWorkbenchState();
                     Notification.success(`✅ 第${i+1}段重录完成 ${(Number(res.segment.duration||res.segment.duration_seconds||0)).toFixed(2)}秒`);
                 } else {
                     Notification.error('重录失败：' + getApiErrorMessage(res) + '。可重试。');
@@ -11840,10 +11842,8 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 const responseData = e && (e.response && e.response.data || e.data);
                 const failedSegment = responseData && (responseData.segment || (responseData.data && (responseData.data.segments || responseData.data.voices || [])[0]));
                 if (failedSegment && typeof failedSegment === 'object') {
-                    Object.assign(s, failedSegment, { need_regenerate: true });
-                    const wb = document.getElementById('psVoiceWorkbench');
-                    if (wb) wb.innerHTML = renderVoiceWorkbenchCards(arr);
-                    updateVoiceSegmentsCounter(); saveCommentaryWorkbenchState();
+                    applyCommentaryVoiceResponses(targets, [failedSegment]);
+                    saveCommentaryWorkbenchState();
                 }
                 Notification.error('重录失败：' + getApiErrorMessage(e) + '。可重试。');
             }
@@ -11853,9 +11853,7 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             const arr = window.psVoicesData || [];
             if (!confirm(`确定删除第${i+1}段吗？`)) return;
             arr.splice(i, 1);
-            const wb = document.getElementById('psVoiceWorkbench');
-            if (wb) wb.innerHTML = renderVoiceWorkbenchCards(arr);
-            updateVoiceSegmentsCounter(); saveCommentaryWorkbenchState();
+            updateCommentarySegmentsAfterEdit();
         }
         function toggleVoiceSegmentLock(i) {
             const arr = window.psVoicesData || [];
@@ -11908,8 +11906,10 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     bannerEl.innerHTML = `⏳ 批量${realScope}进行中：${k+1}/${targets.length}（第 ${i+1} 段）`;
                 }
                 try {
-                    await regenerateSingleVoice(i);
-                    const after = (window.psVoicesData||[])[i];
+                    const currentIndex = (window.psVoicesData || []).indexOf(s);
+                    if (currentIndex < 0) { fail++; continue; }
+                    await regenerateSingleVoice(currentIndex);
+                    const after = s;
                     if (after && isReadyVoiceSegment(after)) ok++; else fail++;
                 } catch(e) {
                     fail++;
@@ -12019,7 +12019,58 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
         }
 
 
+        async function ensureCommentaryProject() {
+            if (!window.currentProjectId) {
+                if (!window.commentaryProjectCreation) {
+                    window.commentaryProjectCreation = (async () => {
+                        const res = await API.post('/api/commentary/create', {
+                            name: (document.getElementById('projectName') || {}).value || '原创解说',
+                            video_path: window.uploadedVideoPath,
+                            script: (document.getElementById('script') || {}).value || '',
+                            voice: window.selectedCommentaryVoice || '',
+                            tts_engine: window.selectedTTSEngine || 'edge-tts',
+                            target_duration_seconds: window.commentaryTargetSeconds || null,
+                            source_duration_seconds: window.sourceDurationSecondsCommentary || null
+                        });
+                        if (!res || res.code !== 0 || !res.data || !res.data.project_id) {
+                            throw new Error('项目创建失败: ' + (res?.msg || '未返回项目 ID'));
+                        }
+                        window.currentProjectId = res.data.project_id;
+                    })();
+                }
+                try { await window.commentaryProjectCreation; }
+                finally { window.commentaryProjectCreation = null; }
+            }
+            currentProjectId = window.currentProjectId;
+            try { sessionStorage.setItem('current_project_id', currentProjectId); } catch (_) {}
+            return currentProjectId;
+        }
+
+        function commentarySyncInputKey() {
+            return JSON.stringify([
+                window.currentProjectId || '', window.uploadedVideoPath || '',
+                (document.getElementById('script') || {}).value || '',
+                (window.psVoicesData || []).map(s => [s.id, s.text, s.revision, s.scene_id, s.start_time, s.end_time, s.source_video,
+                    s.voice_path || s.audio_path || s.audio_url || '', s.duration || s.duration_seconds || 0, s.volume ?? 1, isReadyVoiceSegment(s)])
+            ]);
+        }
+        function getCurrentCommentarySync() {
+            const sync = window.psSyncData;
+            return sync?.strict_timeline === true && typeof sync.sync_id === 'string' && sync.sync_id.trim() &&
+                Array.isArray(sync.timeline) && sync.timeline.length && window.psSyncInputKey === commentarySyncInputKey()
+                ? sync : null;
+        }
+        function invalidateCommentarySync(message) {
+            window.psSyncData = null;
+            window.psSyncInputKey = null;
+            window.psSyncGeneration = (window.psSyncGeneration || 0) + 1;
+            const result = document.getElementById('psSyncResult');
+            if (result) result.textContent = message || '';
+            const exportResult = document.getElementById('jianyingDraftResult');
+            if (exportResult) exportResult.replaceChildren();
+        }
         async function psPuppetSync(btn) {
+            if (window.psSyncRunning) return;
             const videoPath = window.uploadedVideoPath || '';
             if (!videoPath) { Notification.warning('请先上传或选择视频'); return; }
             const voiceSegments = Array.isArray(window.psVoicesData) ? window.psVoicesData : [];
@@ -12028,18 +12079,30 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 Notification.warning(`拟人化精剪需要全部配音就绪：当前 ${readyVoiceCount}/${voiceSegments.length} 段可用。请先批量重试或单段重录。`);
                 return;
             }
-            const shots = (window.psSegmentData && Array.isArray(window.psSegmentData.shots))
-                ? window.psSegmentData.shots
-                : (Array.isArray(window.commentaryShotsData) ? window.commentaryShotsData : []);
-            if (!shots.length) { Notification.warning('请先完成智能镜头分割，再生成拟人化精剪成片'); return; }
+            const shots = commentaryBindingShots();
+            if (!shots.length) { Notification.warning('请先完成智能镜头分割，再为解说段绑定来源'); return; }
+            const unbound = voiceSegments.findIndex(s => !s.text.trim() || !isCommentarySegmentBound(s, videoPath));
+            if (unbound !== -1) {
+                Notification.warning(`第 ${unbound + 1} 段缺少有效正文或画面来源。请在 AI 语音合成区为该段选择镜头并点击「确认绑定」，或删除不需要的段。`);
+                return;
+            }
+            window.psSyncRunning = true;
+            invalidateCommentarySync();
+            const generation = window.psSyncGeneration;
             if (btn) btn.disabled = true;
             const resultEl = document.getElementById('psSyncResult');
             if (resultEl) resultEl.innerHTML = '<div style="padding:10px;">正在拟人化同步...</div>';
             try {
+                const projectId = await ensureCommentaryProject();
+                if (window.psSyncGeneration !== generation) return;
+                const inputKey = commentarySyncInputKey();
+                if (!await saveCommentaryWorkbenchState()) throw new Error('工作台保存失败，未开始同步');
+                if (window.psSyncGeneration !== generation || inputKey !== commentarySyncInputKey()) return;
                 const body = {
+                    strict_timeline: true,
                     video_path: videoPath,
-                    project_id: window.currentProjectId || '',
-                    voices: window.psVoicesData,
+                    project_id: projectId,
+                    voices: voiceSegments,
                     shots: shots,
                     insert_original_audio: document.getElementById('commentaryInsertOriginalAudio') ? document.getElementById('commentaryInsertOriginalAudio').checked : false,
                     original_audio_volume: Number(document.getElementById('originalVolume') ? document.getElementById('originalVolume').value : 20) / 100,
@@ -12047,10 +12110,17 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     ...commentaryOriginalAudioPayload()
                 };
                 const res = await API.post('/api/commentary/puppet-sync', body);
-                // 后端返回 {code:0, data:{timeline,...}}，兼容直接返回 timeline 的旧格式
-                const syncData = (res && res.code === 0 && res.data) ? res.data : (res && res.timeline ? res : null);
-                if (syncData && syncData.timeline) {
+                if (window.psSyncGeneration !== generation || inputKey !== commentarySyncInputKey()) return;
+                const syncData = res?.code === 0 ? res.data : null;
+                if (syncData?.strict_timeline === true && typeof syncData.sync_id === 'string' && syncData.sync_id.trim() &&
+                    Array.isArray(syncData.timeline) && syncData.timeline.length) {
                     window.psSyncData = syncData;
+                    window.psSyncInputKey = inputKey;
+                    if (!await saveCommentaryWorkbenchState()) {
+                        if (window.psSyncGeneration === generation) invalidateCommentarySync();
+                        throw new Error('同步已生成，但工作台保存失败，请重新同步');
+                    }
+                    if (!getCurrentCommentarySync()) return;
                     if (resultEl) {
                         let html = `<div style="color:#10b981;">✅ 同步完成：${syncData.timeline.length} 段时间线</div>`;
                         const targetDuration = Number(syncData.target_duration_seconds);
@@ -12079,15 +12149,18 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                         if (syncData.output_url) html += `<div style="margin-top:8px;"><a href="${syncData.output_url}" target="_blank">▶ 查看成片</a></div>`;
                         resultEl.innerHTML = html;
                     }
-                    if (window.currentProjectId) saveCommentaryWorkbenchState();
-                    Notification.success('拟人化同步完成');
+                    Notification.success('拟人化同步完成，工作台已保存');
                 } else {
-                    if (resultEl) resultEl.innerHTML = `<div style="color:#ef4444;">❌ ${res && (res.msg || res.error) ? (res.msg || res.error) : '同步失败'}</div>`;
+                    if (resultEl) resultEl.textContent = res?.code === 0 ? '服务器未返回有效的严格同步结果（缺少 sync_id 或时间线）' : (res?.msg || res?.error || '同步失败');
                 }
             } catch (e) {
-                if (resultEl) resultEl.innerHTML = `<div style="color:#ef4444;">❌ ${e.message || '请求失败'}</div>`;
+                if (resultEl && (window.psSyncGeneration === generation || window.psSyncGeneration === generation + 1 && !resultEl.textContent)) {
+                    resultEl.textContent = getApiErrorMessage(e) || '同步请求失败';
+                }
+            } finally {
+                window.psSyncRunning = false;
+                if (btn) btn.disabled = false;
             }
-            if (btn) btn.disabled = false;
         }
 
         async function detectJianyingDraftDir(options) {
@@ -12123,28 +12196,11 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
         async function psExportDraft(btn) {
             const projectId = String(window.currentProjectId || '').trim();
             if (!projectId) { Notification.warning('请先创建或打开项目后再导出草稿'); return; }
-            // 确保有可用来源：当前内存变量或工作区内存的历史
-            const workbench = (window.__currentCommentaryProject && window.__currentCommentaryProject.config && window.__currentCommentaryProject.config.workbench) || {};
-            const puppetSync = window.psSyncData || workbench.puppet_sync || {};
-            const voiceSegments = window.psVoicesData || workbench.voice_segments || [];
-            const timeline = (puppetSync && puppetSync.timeline) ? puppetSync.timeline : [];
-            if (!timeline || !timeline.length) {
-                Notification.warning('请先完成拟人化同步后再导出草稿');
+            const puppetSync = getCurrentCommentarySync();
+            if (window.psSyncRunning || !puppetSync) {
+                Notification.warning('没有当前文稿与视频对应的严格同步结果，请先完成音画同步再导出草稿');
                 return;
             }
-            const audioPaths = [];
-            for (const v of (voiceSegments || [])) {
-                if (!v) continue;
-                const p = v.voice_path || v.audio_path || v.audio_url || '';
-                if (p) audioPaths.push(p);
-            }
-            const subtitlePieces = [];
-            for (const seg of timeline || []) {
-                const t = (seg && seg.subtitle_text) ? String(seg.subtitle_text).trim() : '';
-                if (t) subtitlePieces.push(t);
-            }
-            const subtitleText = subtitlePieces.join('\n');
-            const bgmPath = (window.commentaryBgmPath || (window.__currentCommentaryProject && window.__currentCommentaryProject.config && window.__currentCommentaryProject.config.bgm_path) || '');
             const draftDir = (document.getElementById('jianyingDraftDirCommentary') || {}).value || '';
             const projectName = (document.getElementById('projectName') || {}).value || (window.__currentCommentaryProject || {}).name || '';
             const flowerConfig = window.commentaryFlowerConfig || ((window.__currentCommentaryProject || {}).config || {}).flower_config || null;
@@ -12152,11 +12208,8 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
             try {
                 const res = await API.post('/api/commentary/export-jianying-draft', {
                     project_id: projectId,
-                    timeline: timeline || [],
-                    video_path: window.uploadedVideoPath || (window.__currentCommentaryProject && window.__currentCommentaryProject.config && window.__currentCommentaryProject.config.video_path) || '',
-                    audio_paths: audioPaths,
-                    subtitle_text: subtitleText || (document.getElementById('script') || {}).value || '',
-                    bgm_path: bgmPath || '',
+                    strict_timeline: true,
+                    sync_id: puppetSync.sync_id,
                     draft_dir: draftDir.trim(),
                     project_name: projectName.trim(),
                     flower_config: flowerConfig,
@@ -12189,14 +12242,14 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
         }
 
         async function saveCommentaryWorkbenchState() {
-            if (!window.currentProjectId) return;
+            if (!window.currentProjectId) return false;
             try {
                 const baseConfig = (window.__currentCommentaryProject && window.__currentCommentaryProject.config) || {};
                 const config = Object.assign({}, baseConfig, {
                     video_path: window.uploadedVideoPath || baseConfig.video_path || '',
                     source_duration_seconds: window.sourceDurationSecondsCommentary || baseConfig.source_duration_seconds || null,
                     target_duration_seconds: window.commentaryTargetSeconds || baseConfig.target_duration_seconds || null,
-                    script: (document.getElementById('script') || {}).value || baseConfig.script || '',
+                    script: document.getElementById('script')?.value ?? baseConfig.script ?? '',
                     voice: window.selectedCommentaryVoice || baseConfig.voice || '',
                     tts_engine: window.selectedTTSEngine || baseConfig.tts_engine || '',
                     voice_config: Object.assign({}, baseConfig.voice_config || {}, {
@@ -12214,7 +12267,8 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     workbench: Object.assign({}, baseConfig.workbench || {}, {
                         voice_segments: window.psVoicesData || [],
                         shot_segmentation: window.psSegmentData || {},
-                        puppet_sync: window.psSyncData || {}
+                        puppet_sync: window.psSyncData || {},
+                        puppet_sync_input_key: window.psSyncInputKey || null
                     })
                 });
                 const res = await fetch(`/api/projects/${window.currentProjectId}`, {
@@ -12223,24 +12277,32 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                     body: JSON.stringify({ config: config })
                 });
                 const resJson = await res.json();
-                const updatedProject = (resJson && resJson.data) ? resJson.data : resJson;
-                if (updatedProject && updatedProject.id) {
-                    window.__currentCommentaryProject = updatedProject;
+                if (!res.ok || (resJson && resJson.code !== undefined && resJson.code !== 0)) {
+                    throw new Error(resJson?.msg || `HTTP ${res.status}`);
                 }
+                const updatedProject = (resJson && resJson.data) ? resJson.data : resJson;
+                if (!updatedProject || !updatedProject.id) throw new Error('未返回保存后的项目');
+                window.__currentCommentaryProject = updatedProject;
+                return true;
             } catch (e) {
-                console.log('保存工作台状态失败:', e);
+                Notification.error('保存工作台状态失败: ' + e.message);
+                return false;
             }
         }
 
-        async function restoreCommentaryProject(projectId) {
-            if (!projectId) return;
+        async function restoreCommentaryProject(projectId, { isCurrent, syncId, processOutput } = {}) {
+            if (!projectId) return false;
             try {
-                const res = await fetch(`/api/projects/${projectId}`);
+                const res = await fetch(`/api/projects/${encodeURIComponent(projectId)}`);
                 const resJson = await res.json();
+                if (isCurrent && !isCurrent()) return false;
                 const project = (resJson && resJson.data) ? resJson.data : resJson;
-                if (!project || !project.id) { Notification.error('项目数据为空'); return; }
+                if (!res.ok || String(project?.id) !== String(projectId)) {
+                    if (!processOutput) Notification.error(resJson?.msg || '项目数据为空');
+                    return false;
+                }
 
-                window.currentProjectId = projectId;
+                window.currentProjectId = currentProjectId = projectId;
                 window.__currentCommentaryProject = project;
                 const config = project.config || {};
                 const result = project.result || {};
@@ -12251,10 +12313,10 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
 
                 // 视频路径
                 const videoPath = config.video_path || config.videoPath || '';
+                window.uploadedVideoPath = videoPath;
+                const psEl = document.getElementById('psVideoPath');
+                if (psEl) psEl.value = videoPath;
                 if (videoPath) {
-                    window.uploadedVideoPath = videoPath;
-                    const psEl = document.getElementById('psVideoPath');
-                    if (psEl) psEl.value = videoPath;
                     // 加载项目时自动渲染绿色提示框 + 校验文件存在性
                     try {
                         if (typeof showUploadedVideoInfo === 'function') {
@@ -12272,13 +12334,11 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                 }
 
                 // 文案
-                const script = config.script || result.script || '';
-                if (script) {
-                    const scriptEl = document.getElementById('script');
-                    const psScriptEl = document.getElementById('psScript');
-                    if (scriptEl) scriptEl.value = script;
-                    if (psScriptEl) psScriptEl.value = script;
-                }
+                const script = config.script ?? result.script ?? '';
+                const scriptEl = document.getElementById('script');
+                const psScriptEl = document.getElementById('psScript');
+                if (scriptEl) scriptEl.value = script;
+                if (psScriptEl) psScriptEl.value = script;
 
                 // 音色和引擎
                 if (config.voice) {
@@ -12389,38 +12449,28 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
 
                 // 工作台恢复
                 const wb = config.workbench || {};
-                if (wb.voice_segments && wb.voice_segments.length) {
-                    window.psVoicesData = wb.voice_segments.map((s, i) => ({
-                        id: s.id || `seg_r_${Date.now()}_${i}`,
-                        index: i+1,
-                        engine: s.engine || selectedTTSEngine || 'edge-tts',
-                        voice: s.voice || selectedCommentaryVoice || 'zh-CN-XiaoxiaoNeural',
-                        rate: s.rate || 1,
-                        pitch: s.pitch || '+0Hz',
-                        need_regenerate: !!s.need_regenerate,
-                        ...s,
-                    }));
-                    const wbEl = document.getElementById('psVoiceWorkbench');
-                    if (wbEl && typeof renderVoiceWorkbenchCards === 'function') {
-                        wbEl.innerHTML = renderVoiceWorkbenchCards(window.psVoicesData);
-                    } else if (wbEl) {
-                        wbEl.innerHTML = window.psVoicesData.map((s, i) =>
-                            `<div style="padding:8px;border:1px solid #e5e7eb;border-radius:6px;margin-bottom:6px;">
-                                <div style="font-size:13px;">段${i+1}: ${s.text ? s.text.substring(0,50) : ''}...</div>
-                                <div style="font-size:12px;color:#6b7280;">时长: ${s.duration || '?'}s ${s.audio_path ? '✅' : '❌'}</div>
-                            </div>`
-                        ).join('');
-                    }
-                    if (typeof updateVoiceSegmentsCounter === 'function') updateVoiceSegmentsCounter();
-                }
-                if (wb.shot_segmentation && wb.shot_segmentation.shots) {
-                    window.psSegmentData = wb.shot_segmentation;
-                    window.commentaryShotsData = wb.shot_segmentation.shots;
-                    const segEl = document.getElementById('psSegmentResult');
-                    if (segEl) segEl.innerHTML = `<div style="color:#10b981;">已恢复 ${wb.shot_segmentation.shots.length} 个镜头</div>`;
-                }
-                if (wb.puppet_sync && wb.puppet_sync.timeline) {
+                window.psVoicesData = (Array.isArray(wb.voice_segments) ? wb.voice_segments : []).map((s, i) => {
+                    const segment = { engine: selectedTTSEngine || 'edge-tts', voice: selectedCommentaryVoice || 'zh-CN-XiaoxiaoNeural',
+                        rate: 1, pitch: '+0Hz', ...s, id: s.id ?? `seg_r_${Date.now()}_${i}`, text: String(s.text ?? '') };
+                    if (!isCommentarySegmentBound(segment, videoPath)) clearCommentaryBinding(segment);
+                    return segment;
+                });
+                window.psSegmentData = Array.isArray(wb.shot_segmentation?.shots) ? wb.shot_segmentation : null;
+                window.commentaryShotsData = window.psSegmentData?.shots || [];
+                _renderSegmentCompleted(window.commentaryShotsData, document.getElementById('psSegmentResult'), null, false);
+                renderCommentaryVoiceState({ updateText: false });
+                invalidateCommentarySync();
+                const savedSync = result.strict_commentary_render;
+                const voiceSnapshot = window.psVoicesData.map(s => [s.id, s.text, s.revision,
+                    s.scene_id, s.start_time, s.end_time, s.source_video, s.voice_path || s.audio_path || s.audio_url || '']);
+                // /process persists the render and input snapshot, but does not generate a browser key.
+                if (videoPath && savedSync?.strict_timeline === true && savedSync.sync_id &&
+                    savedSync.sync_id === wb.puppet_sync?.sync_id && (!syncId || savedSync.sync_id === syncId) &&
+                    savedSync.script === script && JSON.stringify(savedSync.voice_snapshot) === JSON.stringify(voiceSnapshot)) {
                     window.psSyncData = wb.puppet_sync;
+                    window.psSyncInputKey = commentarySyncInputKey();
+                }
+                if (getCurrentCommentarySync()) {
                     const syncEl = document.getElementById('psSyncResult');
                     if (syncEl) {
                         let html = `<div style="color:#10b981;">✅ 已恢复 ${wb.puppet_sync.timeline.length} 段时间线</div>`;
@@ -12435,21 +12485,25 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
                         if (wb.puppet_sync.output_url) html += `<div style="margin-top:8px;"><a href="${wb.puppet_sync.output_url}" target="_blank">▶ 查看成片</a></div>`;
                         syncEl.innerHTML = html;
                     }
+                } else {
+                    invalidateCommentarySync(wb.puppet_sync?.timeline?.length ? '旧同步结果与当前文稿或视频不匹配，请重新同步。' : '');
                 }
 
                 // 最终成片
-                const outputPath = result.output_path || config.output_path || result.puppet_output_path;
-                if (outputPath && (project.status === 'completed' || project.status === 'processing')) {
+                const outputPath = processOutput || result.output_url || result.output_path || config.output_path || result.puppet_output_path;
+                if (outputPath && (processOutput || project.status === 'completed' || project.status === 'processing')) {
                     showResult(outputPath);
                 }
 
                 let restoreMsg = '已恢复项目';
                 if (wb.voice_segments) restoreMsg += `，配音${wb.voice_segments.length}段`;
                 if (wb.shot_segmentation && wb.shot_segmentation.shots) restoreMsg += `，镜头${wb.shot_segmentation.shots.length}个`;
-                if (wb.puppet_sync && wb.puppet_sync.timeline) restoreMsg += `，时间线${wb.puppet_sync.timeline.length}段`;
+                if (getCurrentCommentarySync()) restoreMsg += `，时间线${wb.puppet_sync.timeline.length}段`;
                 Notification.info(restoreMsg + '，可在对应步骤继续编辑');
+                return true;
             } catch (e) {
                 console.error('恢复项目失败:', e);
+                return false;
             }
         }
 
@@ -12470,9 +12524,9 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
 
             const projectState = window.__currentCommentaryProject || {};
             const config = projectState.config || {};
-            const syncData = window.psSyncData || ((config.workbench || {}).puppet_sync) || {};
-            const syncTimeline = Array.isArray(syncData.timeline) ? syncData.timeline : [];
-            if (!syncTimeline.length) { Notification.warning('请先完成音画同步，生成时间线后再导出多格式文件'); return; }
+            const syncData = getCurrentCommentarySync();
+            if (!syncData) { Notification.warning('请先完成音画同步，生成当前时间线后再导出多格式文件'); return; }
+            const syncTimeline = syncData.timeline;
 
             const videoClips = [], audioClips = [], subtitleClips = [], assets = [], assetPaths = new Set();
             const addAsset = (path, type) => {
@@ -12651,25 +12705,8 @@ body { background: linear-gradient(160deg,#070b18 0%, #0c1222 40%, #101735 100%)
         window.updateCommentaryOriginalAudioUI = typeof updateCommentaryOriginalAudioUI === 'function' ? updateCommentaryOriginalAudioUI : window.updateCommentaryOriginalAudioUI || function(){};
         window.saveCommentaryWorkbenchState = typeof saveCommentaryWorkbenchState === 'function' ? saveCommentaryWorkbenchState : window.saveCommentaryWorkbenchState || function(){};
         window.restoreCommentaryProject = typeof restoreCommentaryProject === 'function' ? restoreCommentaryProject : window.restoreCommentaryProject || function(){};
-        window.syncScriptToVoiceWorkbench = function() {
-            const src = document.getElementById('script') || document.querySelector('textarea[id=finalScript]');
-            const dst = document.getElementById('psScript');
-            if (!dst) return;
-            if (src && src.value) {
-                const result = cleanNarrationSegmentsForVoice(src.value);
-                dst.value = result.segments.join('\n');
-                updateVoiceSegmentsCounter();
-                Notification.success(`已同步并整理为 ${result.segments.length} 段配音文稿${result.dropped ? `，丢弃 ${result.dropped} 个无效碎片` : ''}`);
-            } else Notification.warning('请先生成解说文稿');
-        };
-        window.refreshVoiceWorkbenchSegments = function() {
-            const dst = document.getElementById('psScript');
-            if (!dst || !dst.value.trim()) { Notification.warning('请先填入解说文稿'); return; }
-            const result = cleanNarrationSegmentsForVoice(dst.value);
-            dst.value = result.segments.join('\n');
-            updateVoiceSegmentsCounter();
-            Notification.success(`已整理为 ${result.segments.length} 段完整配音句${result.dropped ? `，丢弃 ${result.dropped} 个无效碎片` : ''}`);
-        };
+        window.previewCommentaryBinding = previewCommentaryBinding;
+        window.confirmCommentaryBinding = confirmCommentaryBinding;
         window.advLoadInterruptedTasks = window.advLoadInterruptedTasks || function(){};
         window.advCreateCheckpoint = typeof advCreateCheckpoint === 'function' ? advCreateCheckpoint : window.advCreateCheckpoint || function(){};
         window.advViewCurrentCheckpoint = typeof advViewCurrentCheckpoint === 'function' ? advViewCurrentCheckpoint : window.advViewCurrentCheckpoint || function(){};

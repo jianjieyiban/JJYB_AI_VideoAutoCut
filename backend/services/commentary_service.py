@@ -567,6 +567,15 @@ class CommentaryService:
         subtitle_file.write_text('\n'.join(lines), encoding='utf-8')
         return str(subtitle_file), len(clips)
 
+    @staticmethod
+    def _commentary_voice_snapshot(voices):
+        fields = ('id', 'text', 'revision', 'scene_id', 'start_time', 'end_time', 'source_video')
+        return [
+            [*(voice.get(field) for field in fields),
+             voice.get('voice_path') or voice.get('audio_path') or voice.get('audio_url') or '']
+            for voice in (voices or []) if isinstance(voice, dict)
+        ]
+
     def puppet_sync_commentary(self,
                                video_path: str,
                                shots: List[Dict],
@@ -583,7 +592,8 @@ class CommentaryService:
                                target_duration_seconds: float = None,
                                project_id: str = '',
                                original_audio_mode: str = 'interval',
-                               original_audio_ratio: float = None) -> Dict:
+                               original_audio_ratio: float = None,
+                               strict_timeline: bool = False) -> Dict:
         """
         拟人化字画音画同步：每段语音匹配一个画面，画面不重复，
         画面短于配音则变速/定格，画面长于配音则智能截取。
@@ -610,6 +620,11 @@ class CommentaryService:
                 v_path = PROJECT_ROOT / video_path
             if not v_path.exists():
                 raise FileNotFoundError(f'视频文件不存在: {v_path}')
+
+            v_path = v_path.resolve()
+            source_stat = v_path.stat() if strict_timeline and render else None
+            if strict_timeline and render and (not project_id or not self.db_manager.get_project(project_id)):
+                raise ValueError('请先保存原创解说项目，再生成逐句同步成片')
 
             # 复用 video_processor 自带的 ffprobe
             try:
@@ -650,11 +665,11 @@ class CommentaryService:
 
             normalized_voices: List[Dict] = []
             for pos, raw_voice in enumerate(voices or []):
-                if not isinstance(raw_voice, dict):
+                if not isinstance(raw_voice, dict) or not str(raw_voice.get('text') or '').strip():
+                    if strict_timeline:
+                        raise ValueError('第%s句配音文本为空或无效' % (pos + 1))
                     continue
-                text = str(raw_voice.get('text') or '').strip()
-                if not text:
-                    continue
+                text = str(raw_voice['text']).strip()
                 audio_path = (
                     raw_voice.get('voice_path')
                     or raw_voice.get('audio_path')
@@ -670,6 +685,8 @@ class CommentaryService:
                 # TTS 估算旧值，与实际音频不符会让匹配策略算错慢放比例，
                 # 导致成片解说词尾部被裁。探测失败才回退前端值 / 字数估算。
                 duration = max(0.0, float(_probe_duration(abs_audio) or 0.0)) if abs_audio else 0.0
+                if strict_timeline and render and duration <= 0:
+                    raise ValueError('第%s句配音无法读取真实时长，请重新配音' % (pos + 1))
                 if duration <= 0:
                     for key in ('duration', 'duration_seconds', 'audio_duration_seconds'):
                         try:
@@ -706,8 +723,10 @@ class CommentaryService:
                 def _f(k_list, default=0.0):
                     for k in k_list:
                         try:
-                            v = float(raw_shot.get(k) or 0)
-                            if v > 0 or k in ('start_time', 'start'):
+                            if raw_shot.get(k) is None:
+                                continue
+                            v = float(raw_shot[k])
+                            if v > 0 or k in ('start_time', 'start', 'from', 'begin_time'):
                                 return v
                         except (TypeError, ValueError):
                             continue
@@ -731,7 +750,11 @@ class CommentaryService:
                         score = float(score)
                 except (TypeError, ValueError):
                     score = 0.5
-                shot_id = str(raw_shot.get('id') or raw_shot.get('shot_id') or ('shot_%d' % pos))
+                shot_id = next((raw_shot[k] for k in ('id', 'shot_id', 'scene_id')
+                                if raw_shot.get(k) is not None), None)
+                if strict_timeline and shot_id is None:
+                    raise ValueError('第%s个镜头没有来源场景编号，请重新分析视频' % (pos + 1))
+                shot_id = str(shot_id if shot_id is not None else 'shot_%d' % pos)
                 scene_type = str(raw_shot.get('scene_type') or raw_shot.get('category') or 'neutral')
                 desc = str(raw_shot.get('description') or raw_shot.get('desc') or raw_shot.get('summary') or '')
                 merged_shot = dict(raw_shot)
@@ -752,8 +775,14 @@ class CommentaryService:
                         or str(v_path)
                     ),
                 })
+                if strict_timeline:
+                    if _to_abs_path(merged_shot['source_video']) != str(v_path):
+                        raise ValueError('镜头素材与当前视频不一致，请重新分析视频')
+                    merged_shot['source_video'] = str(v_path)
                 normalized_shots.append(merged_shot)
 
+            if strict_timeline and not normalized_shots:
+                raise ValueError('找不到已分析的分镜，请先分析视频')
             if not normalized_shots:
                 # 镜头列表完全无效时，兜底按视频时长均分生成 10 段基础镜头
                 try:
@@ -780,6 +809,8 @@ class CommentaryService:
             if not normalized_voices:
                 raise ValueError('配音段列表为空或文本全部无效，无法同步')
 
+            # 原声候选不沿用解说在全部镜头被过滤时的兜底。
+            protected_shots = normalized_shots
             # 片头片尾保护：解说画面不进入素材的片头/片尾保护带
             # （对标剪映粗剪的掐头去尾：黑场/低信息画面 + 比例保护）
             try:
@@ -806,7 +837,8 @@ class CommentaryService:
                             )
                             continue
                         _kept_shots.append(clamped)
-                    if _kept_shots:
+                    protected_shots = _kept_shots
+                    if _kept_shots and not strict_timeline:
                         normalized_shots = _kept_shots
             except Exception as exc:
                 logger.warning('解说片头片尾过滤失败（忽略，继续分镜规划）: %s', exc)
@@ -815,7 +847,14 @@ class CommentaryService:
             # into real source windows and assign one window to every narration
             # segment before the renderer receives the timeline.
             from backend.engine.storyboard_planner import StoryboardPlanner
-            planned_shots = StoryboardPlanner().plan(normalized_shots, normalized_voices)
+            if strict_timeline:
+                for pos, voice in enumerate(normalized_voices, 1):
+                    if _to_abs_path(voice.get('source_video')) != str(v_path):
+                        raise ValueError('第%s句配音没有绑定当前视频，请检查逐句绑定并重新配音' % pos)
+                    voice['source_video'] = str(v_path)
+            planned_shots = StoryboardPlanner().plan(
+                normalized_shots, normalized_voices, require_bindings=strict_timeline,
+            )
             logger.info(
                 '🎬 Storyboard planned: %s narration segments from %s coarse shots',
                 len(planned_shots), len(normalized_shots),
@@ -831,6 +870,9 @@ class CommentaryService:
                 target_duration_seconds=target_duration_seconds,
                 original_audio_mode=original_audio_mode,
                 original_audio_ratio=original_audio_ratio,
+                original_audio_candidates=(protected_shots if str(original_audio_mode).lower() == 'ratio'
+                                           and insert_original_audio and target_duration_seconds
+                                           and original_audio_ratio is not None else None),
             )
 
             timeline_duration = round(sum(
@@ -851,7 +893,7 @@ class CommentaryService:
                 )
 
             resolved_subtitle_path = ''
-            if subtitle_path:
+            if subtitle_path and not strict_timeline:
                 candidate = Path(subtitle_path)
                 if not candidate.is_absolute():
                     candidate = PROJECT_ROOT / candidate
@@ -860,7 +902,7 @@ class CommentaryService:
                 else:
                     logger.warning('传入字幕文件不存在，改为按最终时间线生成: %s', subtitle_path)
             subtitle_count = 0
-            if render and not resolved_subtitle_path:
+            if render and not resolved_subtitle_path and not strict_timeline:
                 resolved_subtitle_path, subtitle_count = self._timeline_subtitle_srt(timeline)
 
             result = {
@@ -886,9 +928,23 @@ class CommentaryService:
                     output_path=output_path or None,
                     bgm_path=bgm_path or None,
                     subtitle_path=resolved_subtitle_path or None,
+                    strict_timeline=strict_timeline,
                 )
                 result['output_video'] = out
-                result['output_url'] = '/' + str(Path(out).relative_to(PROJECT_ROOT)).replace('\\', '/')
+                try:
+                    result['output_url'] = '/' + Path(out).relative_to(PROJECT_ROOT).as_posix()
+                except ValueError:
+                    result['output_url'] = ''
+                if strict_timeline:
+                    rendered = [item['strict_render'] for item in timeline]
+                    resolved_subtitle_path = rendered[0]['subtitle_path']
+                    result.update({
+                        'strict_timeline': True,
+                        'sync_id': rendered[0]['render_id'],
+                        'subtitle_path': resolved_subtitle_path,
+                        'subtitle_count': sum(bool(row['subtitle_text']) for row in rendered),
+                        'timeline_duration': round(rendered[-1]['end_frame'] / rendered[-1]['fps'], 3),
+                    })
                 rendered_duration = _probe_duration(out)
                 if rendered_duration > 0:
                     result['actual_duration_seconds'] = round(rendered_duration, 3)
@@ -921,6 +977,8 @@ class CommentaryService:
                             'shot_segmentation': {'shots': json.loads(json.dumps(shots, ensure_ascii=False, default=str))},
                             'puppet_sync': {
                                 'timeline': json.loads(json.dumps(timeline, ensure_ascii=False, default=str)),
+                                'strict_timeline': result.get('strict_timeline', False),
+                                'sync_id': result.get('sync_id', ''),
                                 'original_audio_summary': json.loads(json.dumps(engine.last_original_audio_summary, ensure_ascii=False, default=str)),
                                 'subtitle_path': resolved_subtitle_path,
                                 'output_video': result.get('output_video', ''), 'output_url': result.get('output_url', ''),
@@ -940,8 +998,28 @@ class CommentaryService:
                             'workbench': workbench,
                         })
                         result_data.update({'puppet_output_path': result.get('output_video', ''), 'puppet_output_url': result.get('output_url', '')})
-                        self.db_manager.update_project(project_id, {'config': config, 'result': result_data})
+                        if result.get('sync_id'):
+                            after = v_path.stat()
+                            if (source_stat.st_size, source_stat.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+                                raise ValueError('原视频在生成成片期间发生变更，请重新分析视频')
+                            result_data['strict_commentary_render'] = {
+                                **workbench['puppet_sync'],
+                                'source_video': str(v_path),
+                                'source_size': source_stat.st_size,
+                                'source_mtime_ns': source_stat.st_mtime_ns,
+                                'bgm_path': bgm_path,
+                                'voice_snapshot': self._commentary_voice_snapshot(voices),
+                                'script': config.get('script') or '',
+                            }
+                        else:
+                            result_data.pop('strict_commentary_render', None)
+                        if not self.db_manager.update_project(project_id, {'config': config, 'result': result_data}) and strict_timeline:
+                            raise RuntimeError('无法保存逐句同步结果，请重新打开项目后再生成')
+                    elif strict_timeline:
+                        raise RuntimeError('项目已不存在，无法保存逐句同步结果')
                 except Exception as persist_error:
+                    if strict_timeline:
+                        raise
                     warning = '拟人化同步结果保存到项目失败：%s' % persist_error
                     logger.warning(warning, exc_info=True)
                     result.setdefault('warnings', []).append(warning)
@@ -964,7 +1042,9 @@ class CommentaryService:
                               draft_dir: str = '',
                               bgm_path: str = '',
                               project_name: str = '',
-                              flower_config: Optional[Dict] = None) -> Dict:
+                              flower_config: Optional[Dict] = None,
+                              strict_timeline: bool = False,
+                              sync_id: str = '') -> Dict:
         """
         导出剪映草稿包（含视频轨道、TTS配音轨道、BGM轨道、字幕文字轨道）
 
@@ -1077,6 +1157,35 @@ class CommentaryService:
                 if pname:
                     resolved_project_name = pname
 
+            if strict_timeline:
+                project_result = project.get('result') or {}
+                if isinstance(project_result, str):
+                    project_result = json.loads(project_result)
+                saved = project_result.get('strict_commentary_render') or {}
+                current_sync = workbench.get('puppet_sync') or {}
+                if (not sync_id or saved.get('sync_id') != sync_id or current_sync.get('sync_id') != sync_id
+                        or not saved.get('strict_timeline') or not saved.get('timeline')):
+                    raise ValueError('找不到当前逐句同步结果，请重新生成后再导出剪映草稿')
+                source = Path(saved['source_video'])
+                current_source = Path(project_config.get('video_path') or '')
+                try:
+                    stat = source.stat()
+                    same_source = ((PROJECT_ROOT / current_source).resolve() == source.resolve()
+                                   and stat.st_size == saved['source_size']
+                                   and stat.st_mtime_ns == saved['source_mtime_ns'])
+                except OSError:
+                    same_source = False
+                if not same_source:
+                    raise ValueError('原视频已更换或失效，请重新分析和生成逐句同步结果')
+                if (saved.get('voice_snapshot') != self._commentary_voice_snapshot(workbench.get('voice_segments'))
+                        or saved.get('script') != (project_config.get('script') or '')):
+                    raise ValueError('文稿或配音已有修改，请重新生成逐句同步结果')
+                resolved_video = str(source)
+                resolved_timeline = saved['timeline']
+                resolved_bgm = saved.get('bgm_path') or ''
+                resolved_subtitle = ''
+                resolved_audio_paths = []
+
             # 自动检测草稿目录
             if not draft_dir:
                 draft_dir = detect_jianying_draft_dir()
@@ -1095,6 +1204,7 @@ class CommentaryService:
                 bgm_path=resolved_bgm,
                 project_name=resolved_project_name,
                 flower_config=resolved_flower_config,
+                **({'strict_timeline': True, 'render_id': sync_id} if strict_timeline else {}),
             )
 
             # 同步写入项目 config.tracks / jianying_draft
@@ -1199,9 +1309,12 @@ class CommentaryService:
         engine = {'azure-tts': 'azure', 'azure_tts': 'azure', 'edge': 'edge-tts', 'edgetts': 'edge-tts',
                   'indextts': 'indextts2', 'index_tts': 'indextts2', 'index-tts2': 'indextts2'}.get(engine, engine)
 
-        if isinstance(segments, list) and segments:
+        binding_keys = ('scene_id', 'start_time', 'end_time', 'source_video', 'revision')
+        structured = isinstance(segments, list) and bool(segments)
+        if structured:
             paragraphs = [
-                {'id': str(item.get('id') or uuid.uuid4().hex), 'index': item.get('index', pos),
+                {**{key: item[key] for key in binding_keys if key in item},
+                 'id': str(item.get('id') or uuid.uuid4().hex), 'index': pos,
                  'text': str(item.get('text') or '').strip()}
                 for pos, item in enumerate(segments) if isinstance(item, dict) and str(item.get('text') or '').strip()
             ]
@@ -1218,7 +1331,8 @@ class CommentaryService:
             raise ValueError(f'script 参数类型无效：期望 str 或 dict，得到 {type(script).__name__}')
 
         original_count = len(paragraphs)
-        paragraphs = self._sanitize_voice_paragraphs(paragraphs)
+        if not structured:
+            paragraphs = self._sanitize_voice_paragraphs(paragraphs)
         if not paragraphs:
             raise ValueError('script does not contain any complete voice segment after cleanup')
         if len(paragraphs) != original_count:
@@ -1243,7 +1357,7 @@ class CommentaryService:
                 duration = max(0.1, len(paragraph['text']) / 4.0)
             actual_engine = engine_used or engine or self.tts_engine.default_engine
             fallback_used = bool(fallback_reason and actual_engine != engine)
-            return {'id': paragraph['id'], 'index': paragraph['index'], 'text': paragraph['text'],
+            return {**paragraph,
                     'voice_path': str(path), 'audio_path': str(path), 'audio_url': url,
                     'duration': duration, 'duration_seconds': duration, 'status': 'ready', 'error': None, 'reason': None,
                     'engine': actual_engine, 'engine_requested': engine or self.tts_engine.default_engine,
@@ -1257,7 +1371,7 @@ class CommentaryService:
             reason = str(reason or 'TTS 合成失败')
             if not reason.startswith(f'[{engine_name}]'):
                 reason = f'[{engine_name}] {reason}'
-            failed_items.append({'id': paragraph['id'], 'index': paragraph['index'], 'text': paragraph['text'],
+            failed_items.append({**paragraph,
                                  'voice_path': '', 'audio_path': '', 'audio_url': '',
                                  'duration': 0.0, 'duration_seconds': 0.0, 'status': 'failed',
                                  'error': reason, 'reason': reason,
@@ -1268,7 +1382,7 @@ class CommentaryService:
                                  'rate': voice_config['rate'], 'volume': voice_config['volume'], 'pitch': voice_config['pitch']})
 
         def finalize():
-            all_segments = voices + failed_items
+            all_segments = sorted(voices + failed_items, key=lambda item: item['index']) if structured else voices + failed_items
             if not with_details:
                 return voices
             fallback_count = sum(1 for item in voices if item.get('fallback_used'))

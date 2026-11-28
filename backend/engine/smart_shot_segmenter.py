@@ -359,7 +359,7 @@ class SmartShotSegmenter:
                     '-'
                 ]
                 proc = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     bufsize=10 * 1024 * 1024
                 )
 
@@ -535,8 +535,8 @@ class SmartShotSegmenter:
         Returns:
             镜头列表，每个元素包含：
               - id: 镜头序号（从 0 开始）
-              - start_time / end_time / duration（秒）
-              - start_frame / end_frame
+              - start_time / end_time / duration（秒，end_time 不包含在区间内）
+              - start_frame / end_frame（均包含在区间内）
               - keyframe_path: 关键帧缩略图路径（可选）
               - score: 画面评分（运动强度+色彩+亮度，0-1，用于后续匹配配音）
               - scene_type: 场景类型（action/calm/vibrant/dark/neutral）
@@ -618,6 +618,21 @@ class SmartShotSegmenter:
         self.logger.info(f'✅ 智能镜头分割完成: 共 {len(shots)} 个镜头, 方法={methods}')
         return shots
 
+    @staticmethod
+    def _append_shot(shots: List[Dict[str, Any]], start_frame: int, end_frame: int,
+                     fps: float, method: str) -> None:
+        if end_frame < start_frame:
+            return
+        shots.append({
+            'id': len(shots),
+            'start_frame': start_frame,
+            'end_frame': end_frame,
+            'start_time': start_frame / fps if fps > 0 else 0.0,
+            'end_time': (end_frame + 1) / fps if fps > 0 else 0.0,
+            'duration': (end_frame - start_frame + 1) / fps if fps > 0 else 0.0,
+            'method': method,
+        })
+
     # ------------------------------------------------------------------ #
     # TransNetV2 检测（新版：预抽帧 + 批处理 + 双阈值 + NMS）
     # ------------------------------------------------------------------ #
@@ -646,14 +661,14 @@ class SmartShotSegmenter:
         # ---- Step 1: 预抽帧（FFmpeg 或 OpenCV 兜底） ----
         if progress_callback:
             progress_callback(2.0)
-        frames, _tf, _fp, stride_used = self._extract_frames_fast(
+        frames, _, _, stride = self._extract_frames_fast(
             video_path, stride, cancel_callback=cancel_callback
         )
         # frames: (N, H=27, W=48, 3) uint8 RGB
         n_samples = frames.shape[0]
         self.logger.info(
             f'🔬 TransNetV2: 已载入 {n_samples} 张采样帧 '
-            f'(stride={stride_used}, 内存={frames.nbytes/1024/1024:.2f}MB)'
+            f'(stride={stride}, 内存={frames.nbytes/1024/1024:.2f}MB)'
         )
         if progress_callback:
             progress_callback(18.0)
@@ -662,23 +677,16 @@ class SmartShotSegmenter:
         # 对于每个窗口中心索引 ci (half <= ci < n_samples-half)，取 [ci-half : ci+half+1]
         # 即窗口 27 帧，中心是 ci
         self._check_cancel(cancel_callback)
+        shots: List[Dict[str, Any]] = []
+        if not n_samples or total_frames <= 0:
+            return shots
+        # 采齐计划样本时覆盖正常尾部；缺少样本则只覆盖到最后成功抽取的帧。
+        last_frame = (n_samples - 1) * stride
+        if n_samples * stride >= total_frames:
+            last_frame = total_frames - 1
         if n_samples < TN_WINDOW:
-            # 视频超短，整个作为一个镜头
-            end_sample_frame = max(0, n_samples - 1)
-            end_global = end_sample_frame * stride
-            return [{
-                'id': 0,
-                'start_frame': 0,
-                'end_frame': max(total_frames - 1, end_global),
-                'start_time': 0.0,
-                'end_time': max(total_frames - 1, end_global) / fps if fps > 0 else 0.0,
-                'duration': max(total_frames - 1, end_global) / fps if fps > 0 else 0.0,
-                'method': 'transnetv2'
-            }]
-
-        n_windows = n_samples - TN_WINDOW + 1
-        if n_windows <= 0:
-            n_windows = 1
+            self._append_shot(shots, 0, last_frame, fps, 'transnetv2')
+            return shots
 
         # 一次性构建所有窗口的 tensor（Numpy 预计算 + 一次 torch.from_numpy，避免逐次 stack）
         # 先构造 (n_windows, 27, H, W, 3) uint8
@@ -756,86 +764,22 @@ class SmartShotSegmenter:
             candidates_global, fps=fps / stride if stride > 0 else fps, min_gap_sec=max(0.3, self.min_scene_len_sec)
         )
 
-        # ---- Step 4: 构建 shots（样本帧索引 -> 真实全局帧索引） ----
-        def _sample_to_global(sample_idx: int) -> int:
-            return int(sample_idx) * stride
-
-        shots: List[Dict[str, Any]] = []
-        if not boundary_sample_indices:
-            # 没检测到边界：整个作为一个镜头
-            last_global = max(total_frames - 1, _sample_to_global(n_samples - 1), 0)
-            shots.append({
-                'id': 0,
-                'start_frame': 0,
-                'end_frame': last_global,
-                'start_time': 0.0,
-                'end_time': last_global / fps if fps > 0 else 0.0,
-                'duration': last_global / fps if fps > 0 else 0.0,
-                'method': 'transnetv2'
-            })
-        else:
-            start_sample = 0
-            sid = 0
-            for bs in boundary_sample_indices:
-                # 边界样本 bs：当前镜头截止到 bs-1 样本，下一个镜头从 bs 样本开始
-                prev_end_sample = bs - 1
-                if prev_end_sample < start_sample:
-                    start_sample = bs
-                    continue
-                start_f = _sample_to_global(start_sample)
-                end_f = min(total_frames - 1, max(start_f, _sample_to_global(prev_end_sample)))
-                if end_f >= start_f:
-                    shots.append({
-                        'id': sid,
-                        'start_frame': start_f,
-                        'end_frame': end_f,
-                        'start_time': start_f / fps if fps > 0 else 0.0,
-                        'end_time': end_f / fps if fps > 0 else 0.0,
-                        'duration': max(0.001, (end_f - start_f + 1) / fps) if fps > 0 else 1.0,
-                        'method': 'transnetv2'
-                    })
-                    sid += 1
-                start_sample = bs
-            # 最后一段
-            start_f = _sample_to_global(start_sample)
-            end_f = max(total_frames - 1, start_f)
-            if end_f >= start_f:
-                shots.append({
-                    'id': sid,
-                    'start_frame': start_f,
-                    'end_frame': end_f,
-                    'start_time': start_f / fps if fps > 0 else 0.0,
-                    'end_time': end_f / fps if fps > 0 else 0.0,
-                    'duration': max(0.001, (end_f - start_f + 1) / fps) if fps > 0 else 1.0,
-                    'method': 'transnetv2'
-                })
-
-        # 去重 & 清理：确保镜头不重叠、按时间升序
-        shots.sort(key=lambda s: int(s.get('start_frame', 0)))
-        cleaned: List[Dict[str, Any]] = []
-        cursor = 0
-        for s in shots:
-            sf = max(cursor, int(s.get('start_frame', 0)))
-            ef = max(sf, int(s.get('end_frame', 0)))
-            if ef >= sf:
-                cleaned.append({
-                    'id': len(cleaned),
-                    'start_frame': sf,
-                    'end_frame': ef,
-                    'start_time': sf / fps if fps > 0 else 0.0,
-                    'end_time': ef / fps if fps > 0 else 0.0,
-                    'duration': max(0.001, (ef - sf + 1) / fps) if fps > 0 else 1.0,
-                    'method': s.get('method', 'transnetv2')
-                })
-                cursor = ef + 1
+        # ---- Step 4: 构建 shots（先映射切点，再减一得到上一段的末帧） ----
+        scene_start = 0
+        for boundary in boundary_sample_indices:
+            cut = boundary * stride
+            if scene_start < cut <= last_frame:
+                self._append_shot(shots, scene_start, cut - 1, fps, 'transnetv2')
+                scene_start = cut
+        self._append_shot(shots, scene_start, last_frame, fps, 'transnetv2')
 
         total_elapsed = time.perf_counter() - t_start
         self.logger.info(
-            f'✅ TransNetV2 镜头检测结束: {len(cleaned)} 个镜头, 总耗时={total_elapsed:.2f}s'
+            f'✅ TransNetV2 镜头检测结束: {len(shots)} 个镜头, 总耗时={total_elapsed:.2f}s'
         )
         if progress_callback:
             progress_callback(70.0)
-        return cleaned
+        return shots
 
     # ------------------------------------------------------------------ #
     # OpenCV 退化检测
@@ -867,6 +811,8 @@ class SmartShotSegmenter:
         )
 
         frame_idx = 0
+        last_read_frame = -1
+        end_frame = -1
         sample_idx = 0
         diff_threshold = 30.0
         hist_threshold = 0.5
@@ -892,6 +838,7 @@ class SmartShotSegmenter:
                 self._check_cancel(cancel_callback)
             target = sample_idx * step
             if total_frames and target >= total_frames:
+                end_frame = total_frames - 1
                 break
             if step > 1 and target != frame_idx:
                 ok_seek = cap.set(cv2.CAP_PROP_POS_FRAMES, target)
@@ -900,6 +847,7 @@ class SmartShotSegmenter:
                         r2, _ = cap.read()
                         if not r2:
                             break
+                        last_read_frame = frame_idx
                         frame_idx += 1
                     if frame_idx < target:
                         break
@@ -907,6 +855,7 @@ class SmartShotSegmenter:
             ret, frame = cap.read()
             if not ret:
                 break
+            last_read_frame = frame_idx
             frame_idx += 1
             try:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -924,17 +873,9 @@ class SmartShotSegmenter:
                 mean_diff = float(np.mean(diff))
                 hist_sim = float(cv2.compareHist(prev_hist, hist, cv2.HISTCMP_CORREL))
                 if mean_diff > diff_threshold and hist_sim < hist_threshold:
-                    end_frame = frame_idx - 1
-                    shots.append({
-                        'id': len(shots),
-                        'start_frame': scene_start,
-                        'end_frame': end_frame,
-                        'start_time': scene_start / fps if fps > 0 else 0.0,
-                        'end_time': end_frame / fps if fps > 0 else 0.0,
-                        'duration': max(0.01, (end_frame - scene_start) / fps) if fps > 0 else 1.0,
-                        'method': 'opencv'
-                    })
-                    scene_start = frame_idx
+                    cut = last_read_frame
+                    self._append_shot(shots, scene_start, cut - 1, fps, 'opencv')
+                    scene_start = cut
 
             prev_gray = gray
             prev_hist = hist
@@ -946,24 +887,14 @@ class SmartShotSegmenter:
         if progress_callback:
             progress_callback(100.0)
 
-        end_frame = max(frame_idx - 1, scene_start)
-        if end_frame >= scene_start:
-            shots.append({
-                'id': len(shots),
-                'start_frame': scene_start,
-                'end_frame': end_frame,
-                'start_time': scene_start / fps if fps > 0 else 0.0,
-                'end_time': end_frame / fps if fps > 0 else 0.0,
-                'duration': max(0.01, (end_frame - scene_start) / fps) if fps > 0 else 1.0,
-                'method': 'opencv'
-            })
-        shots.sort(key=lambda s: int(s.get('start_frame', 0)))
-        for i, s in enumerate(shots):
-            s['id'] = i
+        # 提前读取失败时不能把 seek 到的位置当成已读取的帧。
+        if end_frame < 0:
+            end_frame = last_read_frame
+        self._append_shot(shots, scene_start, end_frame, fps, 'opencv')
 
         self.logger.info(
             f'✅ OpenCV 分割完成: {len(shots)} 个镜头, '
-            f'采样点={sample_idx}, 覆盖帧数≈{frame_idx}, 步长={step}'
+            f'采样点={sample_idx}, 覆盖帧数≈{end_frame + 1}, 步长={step}'
         )
         return shots
 
@@ -1086,7 +1017,10 @@ class SmartShotSegmenter:
                     if ret:
                         thumb = cv2.resize(frame, (320, 180))
                         thumb_path = out_dir / f"shot_{s['id']:04d}.jpg"
-                        cv2.imwrite(str(thumb_path), thumb)
+                        encoded_ok, encoded = cv2.imencode('.jpg', thumb)
+                        if not encoded_ok:
+                            raise RuntimeError('缩略图编码失败')
+                        thumb_path.write_bytes(encoded.tobytes())
                         s['keyframe_path'] = str(thumb_path)
                 except SmartShotSegmentationCancelled:
                     raise

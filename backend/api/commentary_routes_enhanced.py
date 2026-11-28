@@ -3,6 +3,7 @@
 """
 
 import logging
+import math
 import os
 import uuid
 import json
@@ -188,7 +189,7 @@ def normalize_model_brand_keys(payload):
     return payload
 
 
-def _safe_ai_error_response(exc: Exception, default_msg: str = 'AI 服务不可用'):
+def _safe_ai_error_response(exc: Exception, default_msg: str = 'AI 服务不可用', *, scope=None, safe_message=None):
     """将 AIServiceError 转换为对用户安全的错误响应，不暴露内部路径或供应商报文。"""
     if isinstance(exc, AIConfigurationError):
         status, failure_scope = 422, 'ai_configuration'
@@ -208,10 +209,10 @@ def _safe_ai_error_response(exc: Exception, default_msg: str = 'AI 服务不可�
 
     return jsonify({
         'code': 1,
-        'msg': exc.user_message,
+        'msg': safe_message or exc.user_message,
         'data': None,
         'error_code': exc.code,
-        'failure_scope': failure_scope,
+        'failure_scope': scope or failure_scope,
     }), status
 
 
@@ -219,7 +220,7 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
     """注册原创解说API路由（增强版）"""
 
     # 初始化增强服务
-    from backend.services.commentary_service_enhanced import CommentaryServiceEnhanced
+    from backend.services.commentary_service_enhanced import CommentaryInputError, CommentaryScriptError, CommentaryServiceEnhanced
     commentary_service = CommentaryServiceEnhanced(db_manager, socketio, task_service)
 
     def resume_commentary(task_id, project_id, video_path, config):
@@ -271,7 +272,11 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
             data = request.get_json() or {}
             normalize_model_brand_keys(data)
             video_path = str(data.get('video_path') or '').replace('\\', '/')
-            config = data.get('config') or {}
+            config = data.get('config', {})
+            if not isinstance(config, dict):
+                return jsonify({'code': 1, 'msg': '视频分析配置格式无效', 'data': None}), 400
+            if os.getenv('JJYB_COMMENTARY_LOCAL_ONLY') == '1':
+                config['local_only'] = True
             project_id = data.get('project_id') or 'temp'
             precomputed_shots = data.get('precomputed_shots') or data.get('shots')
 
@@ -286,9 +291,10 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
                     end_time = float(shot.get('end_time', shot.get('end')))
                     start_frame = int(shot.get('start_frame', 0))
                     end_frame = int(shot.get('end_frame', start_frame))
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return jsonify({'code': 1, 'msg': f'第 {index + 1} 个镜头时间或帧范围无效', 'data': None}), 400
-                if start_time < 0 or end_time <= start_time or start_frame < 0 or end_frame < start_frame:
+                if not (0 <= start_time < end_time and math.isfinite(end_time)
+                        and 0 <= start_frame <= end_frame):
                     return jsonify({'code': 1, 'msg': f'第 {index + 1} 个镜头范围不合法', 'data': None}), 400
                 normalized = dict(shot)
                 normalized.update(start_time=start_time, end_time=end_time,
@@ -328,6 +334,9 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
             results = commentary_service._analyze_video(video_path_abs, task_id, config)
 
             if results:
+                if config.get('local_only') is True and (results.get('local_only') is not True
+                                                        or results.get('analysis_source') != 'local_vision'):
+                    raise CommentaryInputError('分析未返回本机证据，已停止写稿流程。')
                 # 移除不可序列化字段（如关键帧中的图像ndarray）并做JSON安全化
                 try:
                     if isinstance(results.get('keyframes'), list):
@@ -339,6 +348,8 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
                 try:
                     safe_data = json.loads(json.dumps(results, ensure_ascii=False, default=lambda o: None))
                 except Exception:
+                    if config.get('local_only') is True:
+                        raise
                     # 兜底：直接不带关键帧图像字段
                     safe_data = {'scenes': results.get('scenes'), 'descriptions': results.get('descriptions'), 'summary': results.get('summary')}
                 # 附加真实分析来源元数据
@@ -355,9 +366,18 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
                 mark_task_failed(error)
                 return jsonify({'code': 1, 'msg': '分析失败', 'data': None}), 500
 
+        except CommentaryInputError as e:
+            mark_task_failed(e)
+            return jsonify({'code': 1, 'msg': str(e), 'data': None, 'failure_scope': 'commentary_input'}), 422
         except (AIConfigurationError, AIRequestError, AIResponseError) as e:
             mark_task_failed(e)
-            return _safe_ai_error_response(e, '视频分析失败')
+            safe_message = None
+            if config.get('local_only') is True:
+                if isinstance(e, AIConfigurationError):
+                    safe_message = '本机模型未配置或不可加载：请检查 ASR、说话人、视觉和文案模型的本机配置。'
+                else:
+                    safe_message = '本机剧情证据提取失败：请检查本机模型服务和原片音视频。未切换至云端。'
+            return _safe_ai_error_response(e, '视频分析失败', safe_message=safe_message)
         except Exception as e:
             logger.error(f'❌ 视频分析失败: {e}')
             mark_task_failed(e)
@@ -366,45 +386,49 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
     @app.route('/api/commentary/generate-script', methods=['POST'])
     def generate_script():
         """生成解说文案"""
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'code': 1, 'msg': '文案生成请求格式无效', 'data': None}), 400
+        normalize_model_brand_keys(data)
+        vision_results = data.get('vision_results')
+        config = data.get('config', {})
+        if not isinstance(vision_results, dict) or not vision_results or not isinstance(config, dict):
+            return jsonify({'code': 1, 'msg': '缺少有效的视频分析结果或文案配置', 'data': None}), 400
+        # 此接口同步返回，不创建临时任务；仅本机模式使用已完成的服务端分析。
         try:
-            data = request.get_json()
-            normalize_model_brand_keys(data)
-            vision_results = data.get('vision_results')
-            config = data.get('config', {})
-            # 将前端单独传入的 llm_model 合并进配置，便于后端根据该值切换当前使用的LLM
-            try:
-                llm_model = data.get('llm_model')
-                if llm_model:
-                    config['llm'] = llm_model
-            except Exception:
-                pass
-
-            if not vision_results:
-                return jsonify({'code': 1, 'msg': '缺少视频分析结果', 'data': None}), 400
-
-            # 创建临时任务
-            task_id = str(uuid.uuid4())
-            db_manager.create_task(
-                task_id=task_id,
-                task_type='script_generation',
-                project_id='temp',
-                input_data={'description': '文案生成'}
-            )
-            task = {'id': task_id}
-
-            # 生成文案
-            script = commentary_service._generate_script(vision_results, config, task['id'])
-
-            if script:
-                return jsonify({'code': 0, 'msg': '生成完成', 'data': script})
-            else:
-                return jsonify({'code': 1, 'msg': '生成失败', 'data': None}), 500
-
-        except (AIConfigurationError, AIRequestError, AIResponseError) as e:
-            return _safe_ai_error_response(e, '文案生成失败')
-        except Exception as e:
-            logger.error(f'❌ 文案生成失败: {e}')
-            return jsonify({'code': 1, 'msg': f'生成失败: {str(e)}', 'data': None}), 500
+            analysis_id = vision_results.get('task_id')
+            stored = None
+            if isinstance(analysis_id, str) and analysis_id and db_manager is not None:
+                task = db_manager.get_task(analysis_id)
+                if task and task.get('type') == 'video_analysis' and task.get('status') == 'completed':
+                    stored = task.get('output_data')
+                    if isinstance(stored, str):
+                        try:
+                            stored = json.loads(stored)
+                        except ValueError:
+                            stored = None
+            stored_local = isinstance(stored, dict) and stored.get('local_only') is True
+            if (os.getenv('JJYB_COMMENTARY_LOCAL_ONLY') == '1' or config.get('local_only') is True
+                    or stored_local or vision_results.get('local_only') is True
+                    or 'dialogue_segments' in vision_results):
+                if not stored_local or stored.get('analysis_source') != 'local_vision':
+                    raise CommentaryInputError('缺少已完成的本机分析证据，请在仅本机模式下重新分析视频。')
+                vision_results = stored
+                config['local_only'] = True
+                for key in ('llm', 'llm_model'):
+                    config.pop(key, None)
+            elif data.get('llm_model'):
+                config['llm'] = data['llm_model']
+            script = commentary_service._generate_script(vision_results, config, str(uuid.uuid4()))
+            return jsonify({'code': 0, 'msg': '生成完成', 'data': script})
+        except CommentaryInputError as exc:
+            return jsonify({'code': 1, 'msg': str(exc), 'data': None, 'failure_scope': 'commentary_input'}), 422
+        except (AIConfigurationError, AIRequestError, AIResponseError) as exc:
+            safe_message = str(exc) if isinstance(exc, CommentaryScriptError) else None
+            return _safe_ai_error_response(exc, '文案生成失败', scope='commentary_script', safe_message=safe_message)
+        except Exception:
+            logger.exception('文案生成失败')
+            return jsonify({'code': 1, 'msg': '文案生成失败，请稍后重试。', 'data': None}), 500
 
     @app.route('/api/commentary/process', methods=['POST'])
     def process_video():
@@ -415,6 +439,10 @@ def register_commentary_routes_enhanced(app, db_manager, task_service, socketio)
             project_id = data.get('project_id')
             video_path = data.get('video_path')
             config = data.get('config', {})
+            if not isinstance(config, dict):
+                return jsonify({'code': 1, 'msg': '处理配置格式无效', 'data': None}), 400
+            if os.getenv('JJYB_COMMENTARY_LOCAL_ONLY') == '1':
+                config['local_only'] = True
 
             if not project_id or not video_path:
                 return jsonify({'code': 1, 'msg': '缺少必要参数', 'data': None}), 400

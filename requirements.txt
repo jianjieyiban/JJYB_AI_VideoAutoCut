@@ -42,6 +42,8 @@ torchvision>=0.15.0
 torchaudio>=2.0.0
 ultralytics>=8.0.0
 faster-whisper>=1.0.0
+# 本机整集解说的说话人分离；模型文件另行配置。
+sherpa-onnx>=1.12.0
 
 # ==================== 云端模型 SDK ====================
 openai>=1.0.0

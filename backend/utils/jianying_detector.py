@@ -5,6 +5,7 @@ import html
 import json
 import logging
 import os
+import shutil
 import sys
 import uuid
 from datetime import datetime
@@ -42,7 +43,12 @@ def detect_jianying_draft_info() -> Dict[str, Any]:
     if sys.platform.startswith('win'):
         local_appdata = Path(os.environ.get('LOCALAPPDATA') or str(home / 'AppData' / 'Local'))
         roaming_appdata = Path(os.environ.get('APPDATA') or str(home / 'AppData' / 'Roaming'))
-        # 1) 注册表优先：读取 InstallPath / DraftFolder 等字段
+        # 剪映把自定义保存位置写在 Qt 配置中，默认目录仍可能存在。
+        custom_root = _read_jianying_custom_root(local_appdata)
+        if custom_root:
+            candidates.append(custom_root)
+
+        # 1) 注册表：读取 InstallPath / DraftFolder 等字段
         try:
             import winreg  # type: ignore
             for hkey_name, subkey in [
@@ -340,15 +346,20 @@ def export_draft_package(
     bgm_path: str = '',
     project_name: str = '',
     flower_config: Optional[Dict[str, Any]] = None,
+    *,
+    strict_timeline: bool = False,
+    render_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """导出原生草稿结构；客户端打开兼容性需要独立验收。
 
-    素材保留在原位置，draft_content.json 使用 POSIX 绝对路径引用，不复制素材也不生成 ZIP。
+    严格模式将素材复制到草稿 Resources 中，并引用包内的绝对路径；不生成 ZIP。
+    严格模式必须传入渲染成功后保存的完整 timeline 和对应 render_id；非严格模式沿用外部素材。
     """
     # 先校验真实视频时间线，禁止生成空草稿或仅字幕草稿。
     if not isinstance(timeline, list) or not timeline:
         raise ValueError('时间线为空，无法导出包含视频轨道的剪映草稿')
-    if not any(isinstance(item, dict) and _existing_path(
+    strict_rows = _load_strict_draft_rows(timeline, render_id) if strict_timeline else []
+    if not strict_rows and not any(isinstance(item, dict) and _existing_path(
         item.get('source_video') or item.get('source_video_path') or item.get('video_path') or item.get('source_path') or video_path
     ) for item in timeline):
         raise ValueError('时间线没有合法视频片段，无法导出剪映草稿')
@@ -371,10 +382,10 @@ def export_draft_package(
     draft_path.mkdir(parents=True, exist_ok=False)
 
     warnings: List[str] = []
-    video_file = _existing_path(video_path)
-    if not video_file:
+    video_file = None if strict_rows else _existing_path(video_path)
+    if not strict_rows and not video_file:
         warnings.append('源视频不存在，草稿未创建视频素材。')
-    video_info = _probe_media_info(video_file) if video_file else {}
+    video_info = strict_rows[0]['video_info'] if strict_rows else (_probe_media_info(video_file) if video_file else {})
     canvas_width = int(video_info.get('width') or 1920)
     canvas_height = int(video_info.get('height') or 1080)
     now_us = int(datetime.now().timestamp() * MICROSECONDS)
@@ -388,7 +399,7 @@ def export_draft_package(
         materials['videos'].append(video_materials[str(video_file)])
 
     voice_materials: Dict[str, Dict[str, Any]] = {}
-    for audio_path in audio_paths or []:
+    for audio_path in ([] if strict_rows else audio_paths or []):
         audio_file = _existing_path(audio_path)
         if not audio_file:
             warnings.append(f'配音素材不存在，已跳过: {audio_path}')
@@ -413,7 +424,7 @@ def export_draft_package(
         for item in timeline
     )
     fallback_subtitles: Dict[int, str] = {}
-    if subtitle_text and not any(str(item.get('subtitle_text') or '').strip() for item in timeline if isinstance(item, dict)):
+    if not strict_rows and subtitle_text and not any(str(item.get('subtitle_text') or '').strip() for item in timeline if isinstance(item, dict)):
         narration_items = [index for index, item in enumerate(timeline) if isinstance(item, dict) and not (bool(item.get('original_audio')) or item.get('kind') == 'original_audio')]
         pieces = [piece.strip() for piece in str(subtitle_text).splitlines() if piece.strip()]
         if narration_items and pieces:
@@ -426,7 +437,26 @@ def export_draft_package(
             warnings.append('没有可分配字幕的非原声时间线片段，传入字幕未写入草稿。')
     cursor = 0
     render_index = 11000
-    for item_index, item in enumerate(timeline or []):
+    for item_index, item in enumerate(timeline):
+        if strict_rows:
+            row = strict_rows[item_index]
+            start, end = row['start_us'], row['end_us']
+            duration = end - start
+            video = _video_material(_uuid(), Path(row['video_path']), duration, row['video_info'])
+            audio = _audio_material(_uuid(), Path(row['audio_path']), {'duration': duration / MICROSECONDS})
+            materials['videos'].append(video)
+            materials['audios'].append(audio)
+            video_segments.append(_segment(video['id'], start, duration, 0, duration, 1.0, [], volume=0))
+            audio_segments = original_segments if row['is_original'] else voice_segments
+            audio_segments.append(_segment(audio['id'], start, duration, 0, duration, 1.0, []))
+            if row['subtitle_text']:
+                text_id = _uuid()
+                materials['texts'].append(_text_material(text_id, row['subtitle_text']))
+                text_segments.append(_segment(text_id, start, duration, None, None, 1.0, [text_id], render_index))
+                subtitle_clips.append({'text': row['subtitle_text'], 'start': start / MICROSECONDS, 'end': end / MICROSECONDS})
+                render_index += 1
+            cursor = end
+            continue
         item_video_file = _existing_path(
             item.get('source_video') or item.get('source_video_path') or item.get('video_path') or item.get('source_path') or video_path
         )
@@ -557,10 +587,24 @@ def export_draft_package(
         tracks.append(_track('audio', flower_sfx_segments))
 
     content = _draft_content(draft_id, cursor, canvas_width, canvas_height, now_us, materials, tracks)
+    if strict_rows:
+        content['fps'] = float(strict_rows[0]['fps'])
     try:
         _validate_draft_content(content)
+        if strict_rows:
+            resources = draft_path / 'Resources'
+            resources.mkdir()
+            copies = {}
+            for material in materials['videos'] + materials['audios']:
+                source = Path(material['path'])
+                if source not in copies:
+                    destination = resources / f'{len(copies):04d}{source.suffix}'
+                    shutil.copyfile(source, destination)
+                    copies[source] = destination.as_posix()
+                material['path'] = copies[source]
+                if 'media_path' in material:
+                    material['media_path'] = material['path']
     except Exception:
-        import shutil
         shutil.rmtree(draft_path, ignore_errors=True)
         raise
     meta = _draft_meta(draft_id, draft_path, draft_root, draft_path.name, cursor, now_us, materials)
@@ -571,7 +615,10 @@ def export_draft_package(
     for filename in ('draft_virtual_store.json', 'draft_agency_config.json', 'attachment_pc_common.json', 'attachment_draft_enterprise_info.json'):
         _write_json(draft_path / filename, {})
     (draft_path / 'draft_settings').write_text('', encoding='utf-8')
-    if subtitle_clips:
+    if strict_rows:
+        from backend.engine.puppet_sync_engine import strict_srt
+        (draft_path / 'subtitles.srt').write_text(strict_srt(strict_rows), encoding='utf-8')
+    elif subtitle_clips:
         (draft_path / 'subtitles.srt').write_text(_srt(subtitle_clips), encoding='utf-8')
 
     logger.info('原生剪映草稿导出完成: %s', draft_path)
@@ -597,6 +644,57 @@ def export_draft_package(
         'flower_sound_effect_count': len(flower_sfx_segments), 'flower_sfx_count': len(flower_sfx_segments),
         'total_duration': cursor / MICROSECONDS, 'project_name': project_name or draft_path.name,
     }
+
+
+def _load_strict_draft_rows(timeline: List[Dict[str, Any]], render_id: Optional[str]) -> List[Dict[str, Any]]:
+    from backend.engine.puppet_sync_engine import (
+        STRICT_AUDIO_RATE, STRICT_TIMELINE_FPS, STRICT_TIMELINE_VERSION,
+        strict_audio_samples, strict_frame_boundary, strict_segment_revision, strict_video_info,
+    )
+
+    if not render_id:
+        raise ValueError('严格草稿缺少本次同步的 render_id，请重新同步')
+    cursor = 0
+    rows = []
+    manifest = None
+    directory = None
+    canvas = None
+    for index, item in enumerate(timeline):
+        label = f'严格草稿第 {index + 1} 段'
+        row = item.get('strict_render') if isinstance(item, dict) else None
+        if (not isinstance(row, dict) or row.get('version') != STRICT_TIMELINE_VERSION
+                or row.get('render_id') != render_id or row.get('fps') != STRICT_TIMELINE_FPS
+                or row.get('index') != index or row.get('segment_count') != len(timeline)
+                or row.get('revision') != strict_segment_revision(item)):
+            raise ValueError(f'{label} 缺少或不匹配本次同步版本，请重新同步')
+        start, end = row.get('start_frame'), row.get('end_frame')
+        if type(start) is not int or type(end) is not int or start != cursor or end <= start:
+            raise ValueError(f'{label} 实际帧边界不连续或非法')
+        video, audio = (_existing_path(row.get(key, '')) for key in ('video_path', 'audio_path'))
+        if not video or not audio:
+            raise ValueError(f'{label} 缺少本次同步的逐段视频或音频，请重新同步')
+        if manifest is None:
+            directory = video.parent
+            try:
+                manifest = json.loads((directory / 'timeline.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError) as exc:
+                raise ValueError('严格草稿缺少有效的渲染清单，请重新同步') from exc
+            if not isinstance(manifest, list) or len(manifest) != len(timeline):
+                raise ValueError('严格草稿与实际渲染段数不一致，请重新同步')
+        if video.parent != directory or audio.parent != directory or row != manifest[index]:
+            raise ValueError(f'{label} 与本次实际渲染清单不一致，请重新同步')
+        info = strict_video_info(video)
+        dimensions = (info['width'], info['height'])
+        if info['frames'] != end - start or info['has_audio'] or (canvas is not None and dimensions != canvas):
+            raise ValueError(f'{label} 视频素材与实际渲染边界不一致')
+        samples = strict_frame_boundary(end, STRICT_AUDIO_RATE) - strict_frame_boundary(start, STRICT_AUDIO_RATE)
+        if strict_audio_samples(audio) != samples:
+            raise ValueError(f'{label} 音频素材与实际渲染边界不一致')
+        rows.append(dict(row, video_path=str(video), audio_path=str(audio), video_info=info,
+                         start_us=strict_frame_boundary(start, MICROSECONDS),
+                         end_us=strict_frame_boundary(end, MICROSECONDS)))
+        cursor, canvas = end, dimensions
+    return rows
 
 
 def _build_flower_track_from_subtitles(subtitle_clips: List[Dict[str, Any]], flower_config: Optional[Dict[str, Any]], total_duration: int) -> Dict[str, Any]:
@@ -719,18 +817,32 @@ def _existing_path(value: str) -> Optional[Path]:
     return path.resolve() if path.exists() and path.is_file() else None
 
 
+def _read_jianying_custom_root(local_appdata: Path) -> Optional[Path]:
+    settings = local_appdata / 'JianyingPro' / 'User Data' / 'Config' / 'globalSetting'
+    try:
+        for line in settings.read_text(encoding='utf-8-sig').splitlines():
+            key, separator, value = line.partition('=')
+            if separator and key.strip() == 'currentCustomDraftPath' and value.strip():
+                candidate = Path(value.strip().strip('"').replace('\\\\', '\\'))
+                return candidate if candidate.is_absolute() else None
+    except (OSError, UnicodeError):
+        pass
+    return None
+
+
 def _is_native_jianying_root(path: Path) -> bool:
     try:
-        if not path.exists() or not path.is_dir():
+        if not path.is_dir():
             return False
         resolved = path.resolve()
         parts = [part.casefold() for part in resolved.parts]
-        return (
-            resolved.name.casefold() == 'com.lveditor.draft'
-            and 'user data' in parts
-            and 'projects' in parts
-            and _is_writable_directory(resolved)
-        )
+        default_layout = resolved.name.casefold() == 'com.lveditor.draft' and 'user data' in parts and 'projects' in parts
+        if not default_layout and sys.platform.startswith('win'):
+            local_appdata = Path(os.environ.get('LOCALAPPDATA') or str(Path.home() / 'AppData' / 'Local'))
+            custom_root = _read_jianying_custom_root(local_appdata)
+            if custom_root and custom_root.resolve() == resolved:
+                return _is_writable_directory(resolved)
+        return default_layout and _is_writable_directory(resolved)
     except OSError:
         return False
 
@@ -824,7 +936,7 @@ def _video_material(material_id: str, path: Path, duration: int, info: Dict[str,
 
 def _audio_material(material_id: str, path: Path, info: Dict[str, Any]) -> Dict[str, Any]:
     posix = path.as_posix()
-    return {'app_id': 0, 'category_id': '', 'category_name': 'local', 'check_flag': 1, 'duration': _us(info.get('duration', 0)), 'effect_id': '', 'formula_id': '', 'id': material_id, 'intensifies_path': '', 'is_ai_generate_content': False, 'local_id': '', 'material_id': '', 'material_name': path.name, 'music_id': '', 'name': path.name, 'path': posix, 'query': '', 'resource_id': '', 'source_platform': 0, 'team_id': '', 'type': 'audio', 'video_id': '', 'wave_points': []}
+    return {'app_id': 0, 'category_id': '', 'category_name': 'local', 'check_flag': 1, 'duration': _us(info.get('duration', 0)), 'effect_id': '', 'formula_id': '', 'id': material_id, 'intensifies_path': '', 'is_ai_generate_content': False, 'local_id': '', 'material_id': '', 'material_name': path.name, 'music_id': '', 'name': path.name, 'path': posix, 'query': '', 'resource_id': '', 'source_platform': 0, 'team_id': '', 'type': 'music', 'video_id': '', 'wave_points': []}
 
 
 def _text_material(material_id: str, text: str) -> Dict[str, Any]:

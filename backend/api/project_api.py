@@ -218,6 +218,8 @@ def register_project_routes(app, db_manager):
                 template=data.get('template')
             )
             updates = {key: data[key] for key in ('config', 'result') if isinstance(data.get(key), dict)}
+            if 'result' in updates:
+                updates['result'] = {k: v for k, v in updates['result'].items() if k != 'strict_commentary_render'}
             if updates:
                 project = db_manager.update_project(project['id'], updates)
             return jsonify({'code': 0, 'msg': '创建成功', 'data': _normalize_project(project)})
@@ -236,8 +238,10 @@ def register_project_routes(app, db_manager):
             for key in ('config', 'result'):
                 if isinstance(data.get(key), dict):
                     merged = _json_object(existing.get(key))
-                    merged.update(data[key])
+                    merged.update({k: v for k, v in data[key].items() if key != 'result' or k != 'strict_commentary_render'})
                     data[key] = merged
+                elif key in data:
+                    return jsonify({'code': 1, 'msg': f'{key} 必须是对象', 'data': None}), 400
             project = db_manager.update_project(project_id, data)
             if project:
                 return jsonify({'code': 0, 'msg': '更新成功', 'data': _normalize_project(project)})
@@ -408,7 +412,15 @@ def register_project_routes(app, db_manager):
                     'type': 'project',
                     'action': project.get('status', 'created'),
                     'title': project.get('name', '未命名项目'),
-                    'description': f"项目{project.get('status', '创建')}",
+                    'description': '项目' + {
+                        'draft': '草稿',
+                        'pending': '等待中',
+                        'processing': '处理中',
+                        'running': '处理中',
+                        'completed': '已完成',
+                        'failed': '失败',
+                        'created': '已创建'
+                    }.get(project.get('status', 'created'), '未知'),
                     'timestamp': project.get('created_at', project.get('updated_at')),
                     'user': 'System'
                 }

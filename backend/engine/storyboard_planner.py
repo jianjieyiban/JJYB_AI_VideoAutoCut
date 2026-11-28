@@ -121,9 +121,105 @@ class StoryboardPlanner:
             candidates.append(window)
         return candidates
 
-    def plan(self, shots: List[Dict[str, Any]], voices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    @staticmethod
+    def _binding_id(value: Any) -> str | None:
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return (value.strip() or None) if isinstance(value, str) else None
+
+    @staticmethod
+    def _binding_seconds(value: Any) -> float | None:
+        if isinstance(value, bool):
+            return None
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
+
+    def _plan_bound(self, shots: List[Dict[str, Any]], voices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        by_scene: Dict[str, List[_Window]] = {}
+        for ordinal, shot in enumerate(shots):
+            scene_id = shot.get('scene_id')
+            key = self._binding_id(shot.get('id') if scene_id is None else scene_id)
+            start = self._binding_seconds(shot.get('start_time'))
+            end = self._binding_seconds(shot.get('end_time'))
+            if key is not None and start is not None and end is not None and start < end:
+                by_scene.setdefault(key, []).append(_Window(shot, start, end, ordinal))
+
+        planned: List[Dict[str, Any]] = []
+        unmatched: List[Dict[str, Any]] = []
+        cursor = 0.0
+        for index, voice in enumerate(voices):
+            scene_id = voice.get('scene_id')
+            key = self._binding_id(scene_id)
+            source = voice.get('source_video')
+            left = self._binding_seconds(voice.get('start_time'))
+            right = self._binding_seconds(voice.get('end_time'))
+            duration = self._binding_seconds(voice.get('duration'))
+            choices: List[_Window] = []
+            if key is None or self._binding_id(voice.get('id')) is None or not isinstance(source, str) or not source.strip():
+                reason = 'missing voice binding (id, scene_id or source_video)'
+            elif left is None or right is None or left >= right:
+                reason = 'invalid bound source window'
+            elif not duration:
+                reason = 'invalid voice duration'
+            else:
+                source = source.strip()
+                reason = 'no matching forward source window long enough; rebind the scene or shorten the voice segment'
+                for window in by_scene.get(key, []):
+                    shot = window.shot
+                    shot_source = (shot.get('source_video') or shot.get('source_video_path')
+                                   or shot.get('video_path') or shot.get('source_path'))
+                    if shot_source and (not isinstance(shot_source, str) or shot_source.strip() != source):
+                        continue
+                    start = max(cursor, left, window.start)
+                    limit = min(right, window.end)
+                    end = start + duration
+                    # Allow just one ULP of addition error, without going outside the intersection.
+                    if start < limit and math.isfinite(end) and start < end <= math.nextafter(limit, math.inf):
+                        choices.append(_Window(shot, start, min(end, limit), window.ordinal))
+
+            if not choices:
+                unmatched.append({'index': index, 'id': voice.get('id'), 'scene_id': scene_id,
+                                  'text': voice.get('text', ''), 'reason': reason})
+                continue
+
+            # The earliest finish leaves the most room for the remaining voices.
+            chosen = min(choices, key=lambda window: (window.end, window.start, window.ordinal))
+            cursor = chosen.end
+            planned.append({
+                **chosen.shot,
+                'id': 'storyboard_%03d' % index,
+                'storyboard_source_shot_id': chosen.shot.get('id'),
+                'storyboard_voice_index': index,
+                'storyboard_voice': dict(voice),
+                'scene_id': scene_id,
+                'source_video': source,
+                'start_time': chosen.start,
+                'end_time': chosen.end,
+                'duration': duration,
+                'selection_reason': 'bound scene source window',
+            })
+
+        if unmatched:
+            raise StoryboardPlanningError('cannot build a storyboard from the supplied voice bindings', unmatched)
+        return planned
+
+    def plan(
+        self, shots: List[Dict[str, Any]], voices: List[Dict[str, Any]], *, require_bindings: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Plan in input voice order; strict mode uses only explicit source bindings.
+
+        Bound voices require id, scene_id, source_video, start_time/end_time
+        (source seconds), and positive duration (audio seconds). A shot's scene_id
+        takes precedence over its id. Each strict item records the input voice in
+        storyboard_voice and its zero-based position in storyboard_voice_index.
+        """
         if not shots or not voices:
             raise StoryboardPlanningError('missing shots or voice segments; cannot build storyboard')
+        if require_bindings:
+            return self._plan_bound(shots, voices)
 
         source_start = min(float(shot.get('start_time', 0) or 0) for shot in shots)
         source_end = max(self._shot_end(shot) for shot in shots)
