@@ -36,6 +36,12 @@ class CommentaryScriptError(AIResponseError):
     """Safe validation messages; never includes raw model output."""
 
 
+class CommentaryLengthError(CommentaryScriptError):
+    def __init__(self, count, minimum, maximum):
+        self.count = count
+        super().__init__(f'成稿为 {count} 字，要求 {minimum}–{maximum} 字（不含空格和标点）。')
+
+
 class CommentaryServiceEnhanced:
     """原创解说剪辑服务 - 完整AI流程"""
 
@@ -601,6 +607,7 @@ class CommentaryServiceEnhanced:
     def _local_story_writer(config: Dict) -> Callable[[str], str]:
         """Build a writer from server-only settings; never use project model configuration."""
         import requests
+        from backend.engine.script_generator import LocalStoryReadTimeout
 
         url = os.getenv('JJYB_LOCAL_STORY_URL', '').strip()
         model = os.getenv('JJYB_LOCAL_STORY_MODEL', '').strip()
@@ -632,6 +639,8 @@ class CommentaryServiceEnhanced:
                     content = response.json()['choices'][0]['message']['content']
             except (ValueError, KeyError, IndexError, TypeError):
                 raise AIResponseError('本机文案模型响应格式无效。') from None
+            except requests.ReadTimeout:
+                raise LocalStoryReadTimeout('本机文案模型响应超时。') from None
             except requests.RequestException:
                 raise AIRequestError('无法连接本机文案模型。') from None
             if not isinstance(content, str) or not content.strip():
@@ -960,7 +969,7 @@ class CommentaryServiceEnhanced:
                     provider = self.config_manager.normalize_vision_provider(vision_model_type)
                     model_identity.extend([provider, self.config_manager.get_vision_model(provider),
                                            self.config_manager.get_vision_base_url(provider)])
-                sig_src = json.dumps(['evidence-v2', video_abs, stat.st_size, stat.st_mtime_ns, model_identity,
+                sig_src = json.dumps(['evidence-v3', video_abs, stat.st_size, stat.st_mtime_ns, model_identity,
                                       scene_accuracy, config.get('target_duration') or config.get('target_duration_seconds')],
                                      ensure_ascii=False)
                 if isinstance(precomputed_shots, list):
@@ -1195,6 +1204,11 @@ class CommentaryServiceEnhanced:
             except Exception as e:
                 logger.warning(f'⚠️ 智能场景筛选失败，使用原始场景: {e}')
 
+            # 4.5 对白证据：云端画面分析同样依赖本机 ASR（音频模型在本机），
+            # 没有对白就无法覆盖"推动剧情的对白"，也不得静默降级为纯画面稿。
+            self._emit_progress(task_id, 25, '正在转写原视频对白...')
+            results['dialogue_segments'] = self._transcribe_local_dialogue(video_path)
+
             # 5. 写入缓存（去除不可序列化字段）
             if cache_file:
                 try:
@@ -1332,7 +1346,7 @@ class CommentaryServiceEnhanced:
             raise CommentaryScriptError('文案包含占位内容或写作指令，不能作为成稿。')
         char_count = sum(len(re.findall(r'[^\W_]', text)) for text in texts)
         if not min_chars <= char_count <= max_chars:
-            raise CommentaryScriptError(f'成稿为 {char_count} 字，要求 {min_chars}–{max_chars} 字（不含空格和标点）。')
+            raise CommentaryLengthError(char_count, min_chars, max_chars)
         return {**script, 'opening': opening.strip(), 'closing': closing.strip(), 'segments': segments,
                 'estimated_duration_seconds': round(char_count / 3.5, 2)}
 
@@ -1401,6 +1415,12 @@ class CommentaryServiceEnhanced:
         try:
             local_marker = vision_results.get('local_only') is True
             local_only = self._local_only(config) or local_marker
+            cloud_vision = vision_results.get('cloud_vision')
+            cloud_episode = (not local_only and isinstance(cloud_vision, dict)
+                             and cloud_vision.get('available') is True)
+            if cloud_episode and not isinstance(vision_results.get('dialogue_segments'), list):
+                raise CommentaryInputError('缺少原片对白转写结果，请重新分析视频后再写稿。')
+            whole_episode = local_only or cloud_episode
             if local_only and (not local_marker or vision_results.get('analysis_source') != 'local_vision'):
                 raise CommentaryInputError('缺少可信的本机分析来源，请重新进行本机分析后再写稿。')
             # 1. 根据前端传入的 llm 选择动态切换当前使用的 LLM 模型
@@ -1471,13 +1491,14 @@ class CommentaryServiceEnhanced:
                 raise CommentaryInputError('目标时长无效，请重新设置。') from exc
             if not math.isfinite(target_duration) or target_duration <= 0:
                 raise CommentaryInputError('无法确定视频时长，请重新分析视频或设置有效的目标时长。')
-            if local_only and (not math.isfinite(source_duration) or source_duration <= 0):
-                raise CommentaryInputError('无法确定原片时长，请重新进行本机分析后再写稿。')
-            cutoff = (source_duration if local_only else
+            if whole_episode and (not math.isfinite(source_duration) or source_duration <= 0):
+                raise CommentaryInputError('无法确定原片时长，请重新分析视频后再写稿。')
+            cutoff = (source_duration if whole_episode else
                       min(target_duration, source_duration) if source_duration > 0 else target_duration)
             vision_for_script = dict(vision_results)
             vision_for_script['scenes'] = []
-            for idx, scene in enumerate(vision_results.get('scenes') or []):
+            original_scenes = vision_results.get('original_scenes') if cloud_episode else None
+            for idx, scene in enumerate(original_scenes or vision_results.get('scenes') or []):
                 if not isinstance(scene, dict):
                     continue
                 try:
@@ -1494,7 +1515,16 @@ class CommentaryServiceEnhanced:
                 vision_for_script[field] = [row for row in vision_results.get(field) or []
                                             if isinstance(row, dict) and (row.get('timestamp') is None or
                                                 (type(row['timestamp']) in (int, float) and 0 <= row['timestamp'] < cutoff))]
-            evidence = ScriptGenerator.collect_scene_evidence(vision_for_script, include_timed_evidence=local_only)
+            evidence = ScriptGenerator.collect_scene_evidence(vision_for_script, include_timed_evidence=whole_episode)
+            if cloud_episode:
+                scenes = vision_for_script['scenes']
+                if (not scenes or scenes[0]['start_time'] > 0.000501
+                        or scenes[-1]['end_time'] < source_duration - 0.000501
+                        or any(abs(left['end_time'] - right['start_time']) > 0.000501
+                               for left, right in zip(scenes, scenes[1:]))):
+                    raise CommentaryInputError('镜头时间轴不连续或未覆盖原片，请重新分镜。')
+                if sum(len(item['dialogue_evidence']) for item in evidence) != len(vision_results['dialogue_segments']):
+                    raise CommentaryInputError('部分对白无法对应到原片时间轴，请核对分镜与转写时间。')
             scene_ranges = {}
             descriptions_by_scene = {}
             evidence_by_scene = {}
@@ -1504,7 +1534,7 @@ class CommentaryServiceEnhanced:
                     r'(?:(?:明亮|昏暗|正常光线)的画面(?:，色彩鲜艳)?|画面内容|未识别到具体内容|'
                     r'人物特写镜头|人物在说话|人物在行走|室内场景|室外场景|风景画面|动作场景|静态画面|明亮的场景|昏暗的场景)[。！]?', desc)]
                 key = ScriptGenerator.normalize_scene_id(item['scene_id'])
-                if local_only:
+                if whole_episode:
                     visual = [row for row in item['visual_evidence'] if row['text'] in descriptions]
                     dialogue = item['dialogue_evidence']
                     if key is not None and (visual or dialogue):
@@ -1516,7 +1546,7 @@ class CommentaryServiceEnhanced:
                 elif key is not None and descriptions:
                     scene_ranges[key] = (item['start_time'], item['end_time'])
                     descriptions_by_scene[key] = descriptions
-            if local_only and not scene_ranges:
+            if whole_episode and not scene_ranges:
                 raise CommentaryInputError('没有可用于写稿的具体视觉或有效对白证据，请重新分析素材。')
             if not scene_ranges:
                 raise CommentaryInputError('没有可用于写稿的具体镜头描述，仅有物体、亮度或情绪标签不足以推断动作。请检查视觉模型并重新分析视频。')
@@ -1586,7 +1616,7 @@ class CommentaryServiceEnhanced:
                 'PROJECT_NAME': str(config.get('project_name') or '未命名项目'),
                 'VIDEO_INFO': f'源视频时长 {source_duration:g} 秒；可用镜头 {len(scene_ranges)} 个。',
                 'TARGET_DURATION': f'{target_duration:g} 秒',
-                'SCENE_ANALYSIS': ('见下方的带时间证据' if local_only else json.dumps(
+                'SCENE_ANALYSIS': ('见下方的带时间证据' if whole_episode else json.dumps(
                     [item for item in evidence if ScriptGenerator.normalize_scene_id(item['scene_id']) in scene_ranges],
                     ensure_ascii=False)),
             }
@@ -1698,28 +1728,44 @@ class CommentaryServiceEnhanced:
 
             custom_prompt = "\n".join(custom_requirements_lines)
 
-            if local_only:
-                try:
-                    context_bytes = int(os.getenv('JJYB_LOCAL_STORY_CONTEXT_BYTES', '12000'))
-                    if context_bytes <= 0:
-                        raise ValueError
-                except ValueError as exc:
-                    raise AIConfigurationError('JJYB_LOCAL_STORY_CONTEXT_BYTES 必须为正整数（请求提示词的 UTF-8 字节预算）。') from exc
-                local_writer = self._local_story_writer(config)
+            if whole_episode:
+                model_label = '本机模型' if local_only else '所选文案 API'
+                if local_only:
+                    try:
+                        context_bytes = int(os.getenv('JJYB_LOCAL_STORY_CONTEXT_BYTES', '12000'))
+                        if context_bytes <= 0:
+                            raise ValueError
+                    except ValueError as exc:
+                        raise AIConfigurationError('JJYB_LOCAL_STORY_CONTEXT_BYTES 必须为正整数（请求提示词的 UTF-8 字节预算）。') from exc
+                    request_bytes = context_bytes
+                    model_writer = self._local_story_writer(config)
+                else:
+                    context_bytes, request_bytes = 8000, 120000
+
+                    def model_writer(prompt):
+                        return script_generator._call_provider(prompt, strict_output=True)
 
                 def writer(prompt):
-                    if len(prompt.encode('utf-8')) > context_bytes:
-                        raise CommentaryScriptError('全片提纲、写稿或复核请求超过本机模型上下文预算，未截断证据；请增大上下文或更换本机模型。')
-                    return local_writer(prompt)
+                    if len(prompt.encode('utf-8')) > request_bytes:
+                        raise CommentaryScriptError('全片提纲、写稿或复核请求超过上下文预算，未截断证据；请调整模型或素材。')
+                    return model_writer(prompt)
 
                 try:
+                    from backend.engine.script_generator import LocalStoryEvidenceIncompleteError, LocalStoryFormatError
+
                     events = ScriptGenerator.local_story_events(writer, local_scenes, context_bytes)
                     must_tell = ScriptGenerator.local_story_outline(writer, events)
+                except LocalStoryEvidenceIncompleteError as exc:
+                    raise CommentaryScriptError(
+                        f'{model_label}重试后仍漏记或冲突归类窗口证据，未生成文案。请更换能完整返回结构化结果的文案模型。'
+                    ) from exc
+                except LocalStoryFormatError as exc:
+                    raise CommentaryScriptError(f'{model_label}返回的窗口证据或全片提纲格式无效，未生成文案。') from exc
                 except (TypeError, ValueError) as exc:
                     detail = str(exc)
                     if detail.startswith(('单条证据', '全片证据')):
                         raise CommentaryScriptError(detail) from exc
-                    raise CommentaryScriptError('本机全片提纲或窗口证据返回无效或不完整，未接受文案。') from exc
+                    raise CommentaryScriptError('全片提纲或窗口证据返回无效或不完整，未接受文案。') from exc
 
                 # 每个互不共享可引用镜头的必讲点至少需要一个正文句。
                 source_scenes = {row['id']: scene for scene, rows in evidence_by_scene.items() for row in rows}
@@ -1743,21 +1789,105 @@ class CommentaryServiceEnhanced:
                     '对白只证明有人说了什么，不证明陈述属实；speaker_cluster 仅用于匿名区分，仅 verified_speaker 可确认归属。'
                     '没有 verified_speaker 不得为对白署名。'
                 )
+                length_rule = (f'朗读字数硬限制：opening + segments[].text + closing 共 {min_chars}–{max_chars} 字；'
+                               '只计字母、数字、汉字等文字，不计标点、空格、标题、时间和引用。')
                 prompt = (
-                    '你是解说写作者。' + evidence_rules + '\n' + custom_prompt + '\n'
+                    '你是解说写作者。' + evidence_rules + '\n' + custom_prompt + '\n' + length_rule + '\n'
                     '只输出一个 JSON 对象，含 opening、closing（字符串）和 segments（非空数组），title 可省略。'
-                    '每个正文段含 scene_id、start_time、end_time、text、sentence_evidence_ids。'
+                    + ('每个正文段仅含 scene_id、text、sentence_evidence_ids。每个镜头至多一段，按镜头时间排序，'
+                       '同一镜头的多句话合并成一段。程序使用该镜头的原片起止时间，不输出 start_time、end_time。'
+                       if cloud_episode else '每个正文段含 scene_id、start_time、end_time、text、sentence_evidence_ids。') +
                     '标题、开头、结尾有文字时分别使用 title_evidence_ids、opening_evidence_ids、closing_evidence_ids。'
                     '每个引用字段是二维数组，按顺序为每句列出非空的证据 ID 数组，例如 [["dialogue-1"],["visual-1"]]。'
-                    '每个引用必须与正文段的时间重叠；标题及开头按首段时间，结尾按末段时间。'
+                    '句号、感叹号、问号、分号、英文句点（小数点除外）和换行均分句；每个有字的句子对应一个引用数组。'
+                    '视觉证据的 timestamp 必须满足 start_time <= timestamp < end_time；对白原始区间必须与段落有非零重叠。'
+                    '标题及开头按首段时间，结尾按末段时间；没有证据支持标题时省略 title。'
                     '引用跨切点对白时用其归属镜头编号，不要改写源时间。正文段不得重叠。'
                     '正文及收束必须讲全必讲点；结构为直接切入时，在正文交代开端。不要用标题替代剧情。'
-                    '\n## 全片必讲点及带时间证据\n' + ScriptGenerator.local_story_payload(
+                    + (f'全篇以 {(min_chars + max_chars) // 2} 字为目标，每句话只引用直接支持该句的最少证据 ID，'
+                       '同一必讲点只讲一次，不必逐条复述每条来源，不必每个镜头都写。'
+                       '优先精简背景、重复对白和形容词，不删掉任何必讲点。先自查字数和 JSON 括号再返回。'
+                       '段落示例：{"scene_id":1,"text":"示例句。","sentence_evidence_ids":[["visual-1"]]}。'
+                       if cloud_episode else '')
+                    + '\n## 全片必讲点及带时间证据\n' + ScriptGenerator.local_story_payload(
                         {'must_tell': must_tell, 'scenes': selected_scenes})
                 )
+                def repair_scene(row, required, instruction):
+                    scene_key = ScriptGenerator.normalize_scene_id(row['scene_id'])
+                    repair = ScriptGenerator.parse_local_story_json(writer(
+                        '只重写一个镜头的解说正文。' + evidence_rules + '\n' + custom_prompt + '\n' + instruction
+                        + '保持原段有证据支持的重点，补齐给出的必讲点；仅使用本镜头证据。'
+                        '只输出 JSON，键严格为 text、sentence_evidence_ids。每句用句号结尾，每句一个引用数组。'
+                        '\n## 单镜头返修\n' + ScriptGenerator.local_story_payload({
+                            'scene_id': row['scene_id'], 'text': row['text'], 'evidence': evidence_by_scene[scene_key],
+                            'required_points': required,
+                        })))
+                    if (set(repair) != {'text', 'sentence_evidence_ids'}
+                            or not isinstance(repair['text'], str) or not repair['text'].strip()):
+                        raise LocalStoryFormatError('invalid scene repair')
+                    repaired = {**row, **repair}
+                    ScriptGenerator.local_story_sentences({'segments': [repaired], 'closing': ''}, evidence_by_scene)
+                    return repaired
+
+                def review_sentences(sentences):
+                    verdict = writer(
+                        '你是独立的证据复核员，不创作或修稿。' + evidence_rules + '\n'
+                        '逐句检查该句的全部事实（含疑问里的预设）是否由同条输入所列引用和时间支持。'
+                        '对白应明确归因于说话内容；有歧义或任何事实不受支持就判为不支持。每句 id 必须且仅能判一次。'
+                        '只返回 JSON 对象 {"supported":[{"id":1,"evidence_id":"dialogue-1",'
+                        '"quote":"对应证据的逐字原文引句"}],"unsupported":[2]}。'
+                        '\n## 待复核句子\n' + json.dumps(sentences, ensure_ascii=False))
+                    try:
+                        return ScriptGenerator.validate_local_story_review(verdict, sentences)
+                    except (TypeError, ValueError) as exc:
+                        raise CommentaryScriptError('逐句证据复核返回无效或不完整，未接受文案。') from exc
+
+                def review_story(sentences):
+                    try:
+                        return ScriptGenerator.review_local_whole_story(
+                            writer, sentences, must_tell, custom_prompt, request_bytes=request_bytes)
+                    except (TypeError, ValueError) as exc:
+                        raise CommentaryScriptError('整稿复核返回无效或不完整，未接受文案。') from exc
+
+                def repair_missing(script, missing_ids):
+                    segments = {ScriptGenerator.normalize_scene_id(row['scene_id']): row for row in script['segments']}
+                    repairs = {}
+                    for point in must_tell:
+                        if point['id'] not in missing_ids:
+                            continue
+                        choices = {source_scenes[key] for key in point['evidence_ids']}
+                        scene_key = min(choices, key=lambda key: (key not in segments, scene_ranges[key][0]))
+                        repairs.setdefault(scene_key, []).append({**point, 'evidence_ids': [
+                            key for key in point['evidence_ids'] if source_scenes[key] == scene_key]})
+
+                    def count(text):
+                        return len(re.findall(r'[^\W_]', text))
+
+                    total = count(script['opening']) + count(script['closing']) + sum(
+                        count(row['text']) for row in segments.values())
+                    for scene_key, points in repairs.items():
+                        start, end = scene_ranges[scene_key]
+                        row = segments.get(scene_key, {'scene_id': scene_key, 'text': '', 'start_time': start, 'end_time': end})
+                        other = total - count(row['text'])
+                        # Reserve at least one character for each repair of a previously absent scene.
+                        reserve = sum(key not in segments and key != scene_key for key in repairs)
+                        limit = max_chars - other - reserve
+                        minimum = max(1, min_chars - other) if scene_key == next(reversed(repairs)) else 1
+                        if limit < minimum:
+                            raise CommentaryScriptError('剩余字数预算不足以补写必讲点。')
+                        segments[scene_key] = repair_scene(row, points, f'本镜头正文必须为 {minimum}–{limit} 字。')
+                        size = count(segments[scene_key]['text'])
+                        if not minimum <= size <= limit:
+                            raise CommentaryScriptError('补写镜头超出字数预算。')
+                        total = other + size
+                    return self._validate_commentary_script(
+                        {**script, 'segments': sorted(segments.values(), key=lambda row: row['start_time'])},
+                        scene_ranges, structure, min_chars, max_chars)
+
                 correction = ''
+                draft_prompt = prompt
                 for attempt in range(2):
-                    raw = writer(prompt + correction)
+                    raw = writer(draft_prompt + correction)
                     try:
                         draft = ScriptGenerator.parse_local_story_json(raw)
                         if (set(draft) - {'title', 'opening', 'closing', 'segments', 'title_evidence_ids',
@@ -1766,36 +1896,104 @@ class CommentaryServiceEnhanced:
                                     'scene_id', 'start_time', 'end_time', 'text', 'sentence_evidence_ids'}
                                        for row in (draft.get('segments') if isinstance(draft.get('segments'), list) else []))):
                             raise ValueError('unexpected script fields')
+                        if cloud_episode and isinstance(draft.get('segments'), list):
+                            merged = []
+                            ordered_rows = sorted(
+                                draft['segments'],
+                                key=lambda row: scene_ranges.get(
+                                    ScriptGenerator.normalize_scene_id(row.get('scene_id')) if isinstance(row, dict) else None,
+                                    (math.inf, math.inf),
+                                )[0],
+                            )
+                            for row in ordered_rows:
+                                if not isinstance(row, dict):
+                                    merged.append(row)
+                                    continue
+                                key = ScriptGenerator.normalize_scene_id(row.get('scene_id'))
+                                if key in scene_ranges:
+                                    row['start_time'], row['end_time'] = scene_ranges[key]
+                                    previous = merged[-1] if merged else None
+                                    if (isinstance(previous, dict)
+                                            and ScriptGenerator.normalize_scene_id(previous.get('scene_id')) == key
+                                            and isinstance(previous.get('text'), str) and isinstance(row.get('text'), str)
+                                            and isinstance(previous.get('sentence_evidence_ids'), list)
+                                            and isinstance(row.get('sentence_evidence_ids'), list)):
+                                        previous['text'] += '\n' + row['text']
+                                        previous['sentence_evidence_ids'] += row['sentence_evidence_ids']
+                                        continue
+                                merged.append(row)
+                            draft['segments'] = merged
                         script = self._validate_commentary_script(draft, scene_ranges, structure, min_chars, max_chars)
+                        if cloud_episode:
+                            for index, row in enumerate(script['segments']):
+                                try:
+                                    ScriptGenerator.local_story_sentences({'segments': [row], 'closing': ''}, evidence_by_scene)
+                                except LocalStoryFormatError:
+                                    size = len(re.findall(r'[^\W_]', row['text']))
+                                    script['segments'][index] = repair_scene(row, [], f'修正原段引用，字数接近 {size} 字。')
+                            script = self._validate_commentary_script(script, scene_ranges, structure, min_chars, max_chars)
                         sentences = ScriptGenerator.local_story_sentences(script, evidence_by_scene)
-                    except (TypeError, ValueError, CommentaryScriptError) as exc:
-                        reason = str(exc) if isinstance(exc, CommentaryScriptError) else '本机文案格式或逐句证据引用无效。'
-                    else:
-                        review_prompt = (
-                            '你是独立的证据复核员，不创作或修稿。' + evidence_rules + '\n'
-                            '逐句检查该句的全部事实（含疑问里的预设）是否由同条输入所列引用和时间支持。'
-                            '对白应明确归因于说话内容；有歧义或任何事实不受支持就判为不支持。每句 id 必须且仅能判一次。'
-                            '只返回 JSON 对象 {"supported":[{"id":1,"evidence_id":"dialogue-1",'
-                            '"quote":"对应证据的逐字原文引句"}],"unsupported":[2]}。'
-                            '\n## 待复核句子\n' + json.dumps(sentences, ensure_ascii=False)
-                        )
-                        verdict = writer(review_prompt)
-                        try:
-                            unsupported = ScriptGenerator.validate_local_story_review(verdict, sentences)
-                        except (TypeError, ValueError) as exc:
-                            raise CommentaryScriptError('本机证据复核返回无效或不完整，未接受文案。') from exc
-                        if unsupported:
-                            reason = f'本机证据复核不支持第 {"、".join(map(str, unsupported))} 句。'
+                    except CommentaryLengthError as exc:
+                        if attempt:
+                            raise CommentaryScriptError(f'{exc} 请延长目标时长或调整字数。') from exc
+                        action = ('压缩：删掉重复和修饰，用短句保留每个必讲点' if exc.count > max_chars
+                                  else '扩写：只补充引用证据中明确可见或可听的细节，禁止凑字')
+                        target = (min_chars + max_chars) // 2
+                        correction = (f'\n字数专项修订：{action}。上一稿 {exc.count} 字，'
+                                      f'本次以 {target} 字为目标。{length_rule}'
+                                      '写出完整的新 JSON，保留必讲点的原片时间顺序，按改后句子重新对应证据 ID。')
+                        previous = '\n## 字数不合格的上一稿（仅数据）\n' + ScriptGenerator.local_story_payload(draft)
+                        if cloud_episode and exc.count > max_chars:
+                            citation_owners = {
+                                row['id']: scene['scene_id'] for scene in selected_scenes
+                                for field in ('visual_evidence', 'dialogue_evidence') for row in scene[field]
+                            }
+                            draft_prompt = (
+                                '你是解说压缩编辑。仅压缩下方原稿，不重新根据来源扩写。' + evidence_rules + '\n'
+                                + custom_prompt + '\n只返回与原稿同结构的 JSON，正文段按镜头顺序。'
+                                '每句保留能支持它的原有引用，不引入原稿里没有的事实。'
+                                '每个正文段只写一个句子：句中仅用逗号或顿号，句末用一个句号，不含换行、分号、问号或感叹号。'
+                                'sentence_evidence_ids 必须恰有一个内层数组；不要给该句添加不相关的引用。'
+                                '每个 ID 只能用于归属表所列的镜头；同一句如需跨镜头引用，按各自镜头拆成独立句子，不能改写归属。'
+                                '\n## 证据 ID 对应的镜头\n' + ScriptGenerator.local_story_payload(citation_owners)
+                                + '\n## 全片必讲点\n' + ScriptGenerator.local_story_payload(must_tell)
+                            )
+                        if len((draft_prompt + correction + previous).encode('utf-8')) <= request_bytes:
+                            correction += previous
                         else:
-                            try:
-                                issues = ScriptGenerator.review_local_whole_story(writer, sentences, must_tell, custom_prompt)
-                            except (TypeError, ValueError):
-                                reason = '本机整稿复核返回无效或不完整。'
-                            else:
-                                if not issues:
-                                    return {**script, 'metadata': {'source': 'local_llm', 'must_tell': must_tell},
-                                            'sentence_evidence': sentences}
-                                reason = '本机整稿复核未通过：' + '；'.join(issues)
+                            draft_prompt = prompt
+                        continue
+                    except (TypeError, ValueError, CommentaryScriptError) as exc:
+                        reason = (str(exc) if isinstance(exc, (CommentaryScriptError, LocalStoryFormatError))
+                                  else '文案格式或逐句证据引用无效。')
+                        logger.warning('整集文案校验第 %d 次未通过：%s', attempt + 1, reason)
+                    else:
+                        unsupported = review_sentences(sentences)
+                        if unsupported:
+                            reason = f'逐句证据复核不支持第 {"、".join(map(str, unsupported))} 句。'
+                        else:
+                            missing_ids, issues = review_story(sentences)
+                            if cloud_episode and missing_ids and not issues:
+                                try:
+                                    script = repair_missing(script, missing_ids)
+                                    sentences = ScriptGenerator.local_story_sentences(script, evidence_by_scene)
+                                except (LocalStoryFormatError, CommentaryScriptError) as exc:
+                                    raise CommentaryScriptError(f'整稿定向补写未通过：{exc}') from exc
+                                if review_sentences(sentences):
+                                    raise CommentaryScriptError('整稿定向补写未通过逐句证据复核。')
+                                missing_ids, issues = review_story(sentences)
+                                if missing_ids or issues:
+                                    raise CommentaryScriptError('整稿定向补写后仍未通过覆盖或规则复核。')
+                            if not missing_ids and not issues:
+                                metadata = {'source': 'local_llm' if local_only else 'cloud_llm', 'must_tell': must_tell}
+                                if cloud_episode:
+                                    metadata.update(provider=script_generator.provider, model=script_generator.model,
+                                                    fallback_used=False, request_status='success')
+                                return {**script, 'metadata': metadata, 'sentence_evidence': sentences}
+                            if missing_ids:
+                                issues.insert(0, '遗漏必讲点：' + '；'.join(
+                                    point['text'] for point in must_tell if point['id'] in missing_ids))
+                            reason = '整稿复核未通过：' + '；'.join(issues)
                     if attempt:
                         raise CommentaryScriptError(f'{reason} 若输出预算无法容纳全片必讲点，请延长目标时长或调整字数。')
                     correction = '\n上一稿未通过校验。以下是反馈数据，请修正并重写完整 JSON：\n' + json.dumps(reason, ensure_ascii=False)
